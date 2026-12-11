@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: MIT
+# Generic Node.js Full Lane Reusable Workflow (CI-only; Trivy and Playwright Chromium are never redistributed).
+# Supply-chain notice: Actions (SHA-40) and Trivy CLI v0.77.0 (SHA-256) pinned to hashes verified 2026-12-10.
+# Upstream LICENSE for Trivy v0.77.0 verified 2026-12-11 (Apache-2.0, exact tag refs/tags/v0.77.0).
+# Callers MUST pin this workflow by immutable 40-char commit SHA.
+
+name: Reusable Node.js Full Lane
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: "Node.js version to install"
+        required: false
+        type: string
+        default: "22"
+      build-scripts:
+        description: "Comma-separated validated npm build script names (e.g. build:web,build:ext)"
+        required: false
+        type: string
+        default: ""
+      ignore-scripts:
+        description: "Pass --ignore-scripts to npm ci to block install-time lifecycle scripts (recommended)"
+        required: false
+        type: boolean
+        default: true
+      run-e2e:
+        description: "Install cached Playwright Chromium and run E2E test script (CI-only)"
+        required: false
+        type: boolean
+        default: false
+      e2e-script:
+        description: "Validated npm script name for E2E tests"
+        required: false
+        type: string
+        default: "test:e2e"
+      playwright-workdir:
+        description: "Repo-relative directory containing playwright / playwright-core package.json"
+        required: false
+        type: string
+        default: "."
+      trivy-severity:
+        description: "Comma-separated Trivy severities that fail the build"
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+
+permissions:
+  contents: read
+
+jobs:
+  full-lane:
+    name: Full Lane (Builds + Cached E2E + Trivy FS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+
+      - name: Install dependencies (deterministic npm ci)
+        env:
+          IGNORE_SCRIPTS: ${{ inputs.ignore-scripts }}
+        run: |
+          set -euo pipefail
+          if [ "${IGNORE_SCRIPTS}" = "true" ]; then
+            npm ci --ignore-scripts
+          elif [ "${IGNORE_SCRIPTS}" = "false" ]; then
+            npm ci
+          else
+            echo "::error::Invalid ignore-scripts value: ${IGNORE_SCRIPTS}"
+            exit 2
+          fi
+
+      - name: Run build scripts
+        if: ${{ inputs.build-scripts != '' }}
+        env:
+          BUILD_SCRIPTS: ${{ inputs.build-scripts }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -r -a SCRIPTS <<< "${BUILD_SCRIPTS}"
+          for raw in "${SCRIPTS[@]}"; do
+            script="${raw#"${raw%%[![:space:]]*}"}"
+            script="${script%"${script##*[![:space:]]}"}"
+            [ -z "${script}" ] && continue
+            if [[ ! "${script}" =~ ^[A-Za-z0-9:_-]+$ ]]; then
+              echo "::error::Invalid build script name: ${script}"
+              exit 2
+            fi
+            npm run -- "${script}"
+          done
+
+      - name: Cache Playwright browsers (CI-only, never redistributed)
+        if: ${{ inputs.run-e2e }}
+        id: pw-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('**/package-lock.json') }}
+
+      - name: Install Playwright Chromium browser (CI-only, pinned local binary)
+        if: ${{ inputs.run-e2e && steps.pw-cache.outputs.cache-hit != 'true' }}
+        env:
+          PW_WORKDIR: ${{ inputs.playwright-workdir }}
+        run: |
+          set -euo pipefail
+          if [[ "${PW_WORKDIR}" == /* || "${PW_WORKDIR}" == -* || "${PW_WORKDIR}" == *".."* || ! "${PW_WORKDIR}" =~ ^[A-Za-z0-9_.][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::Invalid repo-relative playwright-workdir."
+            exit 2
+          fi
+          PW_BIN="${PW_WORKDIR}/node_modules/.bin/playwright-core"
+          if [ ! -x "${PW_BIN}" ]; then
+            echo "::error::Lockfile-pinned playwright-core binary not found at ${PW_BIN}."
+            exit 2
+          fi
+          "${PW_BIN}" install chromium
+
+      - name: Install Playwright OS dependencies (CI-only, pinned local binary)
+        if: ${{ inputs.run-e2e }}
+        env:
+          PW_WORKDIR: ${{ inputs.playwright-workdir }}
+        run: |
+          set -euo pipefail
+          if [[ "${PW_WORKDIR}" == /* || "${PW_WORKDIR}" == -* || "${PW_WORKDIR}" == *".."* || ! "${PW_WORKDIR}" =~ ^[A-Za-z0-9_.][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::Invalid repo-relative playwright-workdir."
+            exit 2
+          fi
+          PW_BIN="${PW_WORKDIR}/node_modules/.bin/playwright-core"
+          if [ ! -x "${PW_BIN}" ]; then
+            echo "::error::Lockfile-pinned playwright-core binary not found at ${PW_BIN}."
+            exit 2
+          fi
+          "${PW_BIN}" install-deps chromium
+
+      - name: Run Playwright E2E suite
+        if: ${{ inputs.run-e2e }}
+        env:
+          E2E_SCRIPT: ${{ inputs.e2e-script }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${E2E_SCRIPT}" =~ ^[A-Za-z0-9:_-]+$ ]]; then
+            echo "::error::Invalid e2e-script name."
+            exit 2
+          fi
+          npm run -- "${E2E_SCRIPT}"
+
+      - name: Scan filesystem with Trivy CLI (SHA-256 verified, CI-only)
+        # Never use curl|sh or mutable action tags; verify release tarball checksum before extraction.
+        # CI-only security scanner; binary is never packaged or redistributed.
+        # Upstream LICENSE for v0.77.0 verified 2026-12-11 (Apache-2.0).
+        env:
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+          TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
+        run: |
+          set -euo pipefail
+          if [ "${TRIVY_SHA256}" = "REPLACE_WITH_VERIFIED_SHA256" ] || [[ ! "${TRIVY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::TRIVY_SHA256 must be a verified 64-char hex SHA-256 checksum before enabling."
+            exit 1
+          fi
+          if [[ ! "${TRIVY_SEVERITY}" =~ ^(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL)(,(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL))*$ ]]; then
+            echo "::error::Invalid trivy-severity input."
+            exit 2
+          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TARBALL="${TMP_DIR}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar --no-same-owner -xzf "${TARBALL}" -C "${TMP_DIR}" trivy
+          "${TMP_DIR}/trivy" --version
+          "${TMP_DIR}/trivy" fs --scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 1 --ignore-unfixed .

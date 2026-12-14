@@ -133,22 +133,49 @@ jobs:
         run: |
           set -euo pipefail
           SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
           if [[ "${NODE_TEST_DIR}" == /* || "${NODE_TEST_DIR}" == -* || "${NODE_TEST_DIR}" == *".."* || ! "${NODE_TEST_DIR}" =~ ${SAFE_PATH_RE} ]]; then
             echo "::error::Invalid repo-relative node-test-dir."
             exit 2
           fi
-          if [ -L "${NODE_TEST_DIR}" ] || [ ! -d "${NODE_TEST_DIR}" ]; then
-            echo "::error::node-test-dir must be a real non-symlink directory."
-            exit 2
-          fi
+          assert_confined_path "${NODE_TEST_DIR}" "dir"
           shopt -s nullglob
           RAW_FILES=("${NODE_TEST_DIR}"/*.test.mjs)
           TEST_FILES=()
           for f in "${RAW_FILES[@]}"; do
-            if [ -L "${f}" ] || [ ! -f "${f}" ]; then
-              echo "::error::Symlink or non-regular test file blocked: ${f}"
-              exit 2
-            fi
+            assert_confined_path "${f}" "file"
             TEST_FILES+=("${f}")
           done
           if [ "${#TEST_FILES[@]}" -eq 0 ]; then
@@ -165,20 +192,47 @@ jobs:
         run: |
           set -euo pipefail
           SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
           for val in "${EVAL_SCRIPT}" "${EVAL_PACK}"; do
             if [ -z "${val}" ] || [[ "${val}" == /* || "${val}" == -* || "${val}" == *".."* || ! "${val}" =~ ${SAFE_PATH_RE} ]]; then
               echo "::error::Invalid or missing eval-script-path / eval-pack-dir."
               exit 2
             fi
           done
-          if [ -L "${EVAL_SCRIPT}" ] || [ ! -f "${EVAL_SCRIPT}" ]; then
-            echo "::error::eval-script-path must be a regular non-symlink file."
-            exit 2
-          fi
-          if [ -L "${EVAL_PACK}" ] || [ ! -d "${EVAL_PACK}" ]; then
-            echo "::error::eval-pack-dir must be a real non-symlink directory."
-            exit 2
-          fi
+          assert_confined_path "${EVAL_SCRIPT}" "file"
+          assert_confined_path "${EVAL_PACK}" "dir"
           node "${EVAL_SCRIPT}" --pack "${EVAL_PACK}"
 
       - name: Run docs/registry drift check
@@ -190,24 +244,48 @@ jobs:
         run: |
           set -euo pipefail
           SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
           for val in "${REG_SCRIPT}" "${REG_ROOT}" "${REG_VAULT}"; do
             if [ -z "${val}" ] || [[ "${val}" == /* || "${val}" == -* || "${val}" == *".."* || ! "${val}" =~ ${SAFE_PATH_RE} ]]; then
               echo "::error::Invalid or missing registry-check-script / registry-root / registry-vault."
               exit 2
             fi
           done
-          if [ -L "${REG_SCRIPT}" ] || [ ! -f "${REG_SCRIPT}" ]; then
-            echo "::error::registry-check-script must be a regular non-symlink file."
-            exit 2
-          fi
-          if [ -L "${REG_ROOT}" ] || [ ! -d "${REG_ROOT}" ]; then
-            echo "::error::registry-root must be a real non-symlink directory."
-            exit 2
-          fi
-          if [ -L "${REG_VAULT}" ] || [ ! -d "${REG_VAULT}" ]; then
-            echo "::error::registry-vault must be a real non-symlink directory."
-            exit 2
-          fi
+          assert_confined_path "${REG_SCRIPT}" "file"
+          assert_confined_path "${REG_ROOT}" "dir"
+          assert_confined_path "${REG_VAULT}" "dir"
           node "${REG_SCRIPT}" --root "${REG_ROOT}" --vault "${REG_VAULT}"
 
       - name: Run Mermaid diagram lint
@@ -218,14 +296,44 @@ jobs:
         run: |
           set -euo pipefail
           SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
           if [[ "${MERMAID_SCRIPT}" == /* || "${MERMAID_SCRIPT}" == -* || "${MERMAID_SCRIPT}" == *".."* || ! "${MERMAID_SCRIPT}" =~ ${SAFE_PATH_RE} ]]; then
             echo "::error::Invalid repo-relative mermaid-lint-script."
             exit 2
           fi
-          if [ -L "${MERMAID_SCRIPT}" ] || [ ! -f "${MERMAID_SCRIPT}" ]; then
-            echo "::error::mermaid-lint-script must be a regular non-symlink file."
-            exit 2
-          fi
+          assert_confined_path "${MERMAID_SCRIPT}" "file"
           TARGET_ARR=()
           while IFS= read -r raw_line; do
             raw_line="${raw_line%$'\r'}"
@@ -236,13 +344,14 @@ jobs:
               echo "::error::Invalid repo-relative mermaid-lint-targets entry: ${t}"
               exit 2
             fi
+            assert_confined_path "${t}" "any"
             TARGET_ARR+=("${t}")
           done < <(printf '%s\n' "${MERMAID_TARGETS}" | tr ',' '\n')
           if [ "${#TARGET_ARR[@]}" -eq 0 ]; then
             echo "::error::mermaid-lint-targets must not be empty."
             exit 2
           fi
-          node "${MERMAID_SCRIPT}" --root "${GITHUB_WORKSPACE}" -- "${TARGET_ARR[@]}"
+          node "${MERMAID_SCRIPT}" --root "${WS_REAL}" -- "${TARGET_ARR[@]}"
 
       - name: Verify Markdown Dual Budget (lines and bytes, fail-closed)
         if: ${{ inputs.budget-dir != '' }}
@@ -254,6 +363,39 @@ jobs:
         run: |
           set -euo pipefail
           SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
           if [[ "${BUDGET_DIR}" == /* || "${BUDGET_DIR}" == -* || "${BUDGET_DIR}" == *".."* || ! "${BUDGET_DIR}" =~ ${SAFE_PATH_RE} ]]; then
             echo "::error::Invalid repo-relative budget-dir."
             exit 2
@@ -262,10 +404,7 @@ jobs:
             echo "::error::budget-max-lines, budget-max-bytes, and budget-warn-pct must be positive integers."
             exit 2
           fi
-          if [ -L "${BUDGET_DIR}" ] || [ ! -d "${BUDGET_DIR}" ]; then
-            echo "::error::budget-dir must be a real non-symlink directory."
-            exit 2
-          fi
+          assert_confined_path "${BUDGET_DIR}" "dir"
           shopt -s nullglob
           MD_FILES=("${BUDGET_DIR}"/*.md)
           if [ "${#MD_FILES[@]}" -eq 0 ]; then
@@ -274,10 +413,11 @@ jobs:
           fi
           FAILED=0
           for f in "${MD_FILES[@]}"; do
-            if [ -L "${f}" ] || [ ! -f "${f}" ]; then
-              echo "::error::Symlink or non-regular file blocked in budget-dir: ${f}"
+            if [[ ! "${f}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Unsafe Markdown filename in budget-dir (blocked to prevent annotation injection)."
               exit 2
             fi
+            assert_confined_path "${f}" "file"
             lines="$(wc -l < "${f}" | tr -d '[:space:]')"
             bytes="$(wc -c < "${f}" | tr -d '[:space:]')"
             lines_pct="$(( (lines * 100) / MAX_LINES ))"

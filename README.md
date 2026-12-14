@@ -22,7 +22,7 @@ Generic, hardened **Reusable Workflows** (`on: workflow_call`) for Node.js repos
 > **Publication Gate (`H3`):** Creating the public GitHub repository and pushing this directory is strictly a **human-only action**. Before publishing, verify every placeholder and security control below.
 
 ### A. Pinned GitHub Actions (40-Char Immutable SHA) & Re-Verification
-Never leave `REPLACE_WITH_VERIFIED_SHA40` or mutable tags (`@v4`, `@main`) in production workflows. Both staging workflows are pinned to the immutable commit SHAs verified on **`2026-12-10`**:
+Never leave `REPLACE_WITH_VERIFIED_SHA40` or mutable tags (`@v4`, `@main`) in production workflows. All four reusable workflows are pinned to the immutable commit SHAs verified on **`2026-12-10`**:
 
 | Action | Tag | Pinned SHA-40 (`2026-12-10`) |
 | :--- | :---: | :--- |

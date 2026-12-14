@@ -2,6 +2,7 @@
 # Generic Node.js Fast Lane Reusable Workflow (CI-only; external CLI tools are never redistributed).
 # Supply-chain notice: Actions (SHA-40) and Gitleaks CLI (SHA-256) pinned to hashes verified 2026-12-10.
 # Upstream LICENSE for Gitleaks v8.30.1 verified 2026-12-11 (MIT, exact tag refs/tags/v8.30.1).
+# Node 24 Action upgrades remain marked unverified until explicit human verification (git ls-remote + LICENSE).
 # Callers MUST pin this workflow by immutable 40-char commit SHA.
 
 name: Reusable Node.js Fast Lane
@@ -25,22 +26,32 @@ on:
         type: boolean
         default: true
       unit-test-script:
-        description: "Validated npm script name for fast unit tests (alphanumeric, :, _, - only)"
+        description: "Validated npm script name for fast unit tests (alphanumeric, :, _, - only; ignored when node-test-files is set)"
         required: false
         type: string
         default: "test"
+      install-deps:
+        description: "Run npm ci before unit tests (set false for self-contained node --test suites; lockfiles SPDX still runs unless docs-only is true — use ci-governance-generic.yml for repos without package-lock.json)"
+        required: false
+        type: boolean
+        default: true
+      node-test-files:
+        description: "Optional comma- or newline-separated repo-relative test file paths run via 'node --test --test-concurrency=4'"
+        required: false
+        type: string
+        default: ""
       ignore-scripts:
         description: "Pass --ignore-scripts to npm ci to block install-time lifecycle scripts (recommended)"
         required: false
         type: boolean
         default: true
       mermaid-lint-path:
-        description: "Optional repo-relative path to a Node Mermaid linter script"
+        description: "Optional repo-relative path to a Node Mermaid linter script (supports spaces and '&')"
         required: false
         type: string
         default: ""
       mermaid-lint-targets:
-        description: "Space-separated repo-relative paths for Mermaid lint (when mermaid-lint-path is set)"
+        description: "Comma- or newline-separated repo-relative paths for Mermaid lint (supports spaces and '&'; used when mermaid-lint-path is set)"
         required: false
         type: string
         default: "docs"
@@ -108,7 +119,7 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ inputs.node-version }}
-          cache: ${{ (!inputs.docs-only && inputs.run-unit-tests) && 'npm' || '' }}
+          cache: ${{ (!inputs.docs-only && inputs.run-unit-tests && inputs.install-deps) && 'npm' || '' }}
 
       - name: Run optional Mermaid lint
         if: ${{ inputs.mermaid-lint-path != '' }}
@@ -117,22 +128,63 @@ jobs:
           MERMAID_LINT_TARGETS: ${{ inputs.mermaid-lint-targets }}
         run: |
           set -euo pipefail
-          if [[ "${MERMAID_LINT_PATH}" == /* || "${MERMAID_LINT_PATH}" == -* || "${MERMAID_LINT_PATH}" == *".."* || ! "${MERMAID_LINT_PATH}" =~ ^[A-Za-z0-9_.][A-Za-z0-9._/-]*$ ]]; then
+          SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
+          if [[ "${MERMAID_LINT_PATH}" == /* || "${MERMAID_LINT_PATH}" == -* || "${MERMAID_LINT_PATH}" == *".."* || ! "${MERMAID_LINT_PATH}" =~ ${SAFE_PATH_RE} ]]; then
             echo "::error::Invalid repo-relative mermaid-lint-path."
             exit 2
           fi
-          read -r -a TARGET_ARR <<< "${MERMAID_LINT_TARGETS}"
+          assert_confined_path "${MERMAID_LINT_PATH}" "file"
+          TARGET_ARR=()
+          while IFS= read -r raw_line; do
+            raw_line="${raw_line%$'\r'}"
+            t="${raw_line#"${raw_line%%[![:space:]]*}"}"
+            t="${t%"${t##*[![:space:]]}"}"
+            [ -z "${t}" ] && continue
+            if [[ "${t}" == /* || "${t}" == -* || "${t}" == *".."* || ! "${t}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Invalid repo-relative mermaid-lint-targets entry: ${t}"
+              exit 2
+            fi
+            assert_confined_path "${t}" "any"
+            TARGET_ARR+=("${t}")
+          done < <(printf '%s\n' "${MERMAID_LINT_TARGETS}" | tr ',' '\n')
           if [ "${#TARGET_ARR[@]}" -eq 0 ]; then
             echo "::error::mermaid-lint-targets must not be empty."
             exit 2
           fi
-          for t in "${TARGET_ARR[@]}"; do
-            if [[ "${t}" == /* || "${t}" == -* || "${t}" == *".."* || ! "${t}" =~ ^[A-Za-z0-9_.][A-Za-z0-9._/-]*$ ]]; then
-              echo "::error::Invalid repo-relative mermaid-lint-targets entry: ${t}"
-              exit 2
-            fi
-          done
-          node "${MERMAID_LINT_PATH}" --root "${GITHUB_WORKSPACE}" -- "${TARGET_ARR[@]}"
+          node "${MERMAID_LINT_PATH}" --root "${WS_REAL}" -- "${TARGET_ARR[@]}"
 
       - name: Verify SPDX license policy on lockfiles (fail-closed)
         if: ${{ !inputs.docs-only }}
@@ -461,7 +513,7 @@ jobs:
           EOF
 
       - name: Install dependencies (deterministic npm ci)
-        if: ${{ !inputs.docs-only && inputs.run-unit-tests }}
+        if: ${{ !inputs.docs-only && inputs.run-unit-tests && inputs.install-deps }}
         env:
           IGNORE_SCRIPTS: ${{ inputs.ignore-scripts }}
         run: |
@@ -475,8 +527,8 @@ jobs:
             exit 2
           fi
 
-      - name: Run fast unit tests
-        if: ${{ !inputs.docs-only && inputs.run-unit-tests }}
+      - name: Run fast unit tests (npm script)
+        if: ${{ !inputs.docs-only && inputs.run-unit-tests && inputs.node-test-files == '' }}
         env:
           UNIT_TEST_SCRIPT: ${{ inputs.unit-test-script }}
         run: |
@@ -486,3 +538,54 @@ jobs:
             exit 2
           fi
           npm run -- "${UNIT_TEST_SCRIPT}"
+
+      - name: Run self-contained Node test files (node --test)
+        if: ${{ !inputs.docs-only && inputs.run-unit-tests && inputs.node-test-files != '' }}
+        env:
+          NODE_TEST_FILES: ${{ inputs.node-test-files }}
+        run: |
+          set -euo pipefail
+          SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target test file does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}/"* ]] || [ ! -f "${resolved}" ]; then
+              echo "::error::Test file must be a regular file inside workspace (S6): ${target}"
+              exit 2
+            fi
+          }
+          TEST_ARR=()
+          while IFS= read -r raw_line; do
+            raw_line="${raw_line%$'\r'}"
+            f="${raw_line#"${raw_line%%[![:space:]]*}"}"
+            f="${f%"${f##*[![:space:]]}"}"
+            [ -z "${f}" ] && continue
+            if [[ "${f}" == /* || "${f}" == -* || "${f}" == *".."* || ! "${f}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Invalid repo-relative node-test-files entry: ${f}"
+              exit 2
+            fi
+            assert_confined_path "${f}"
+            TEST_ARR+=("${f}")
+          done < <(printf '%s\n' "${NODE_TEST_FILES}" | tr ',' '\n')
+          if [ "${#TEST_ARR[@]}" -eq 0 ]; then
+            echo "::error::node-test-files must contain at least one valid test file."
+            exit 2
+          fi
+          node --test --test-concurrency=4 -- "${TEST_ARR[@]}"

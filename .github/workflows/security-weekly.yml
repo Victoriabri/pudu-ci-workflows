@@ -1,0 +1,437 @@
+# SPDX-License-Identifier: MIT
+# Generic Weekly Security Hygiene Reusable Workflow (CI-only, <= 10 min, < 1% GitHub Free quota).
+# Supply-chain notice: Actions (SHA-40), Gitleaks v8.30.1 (SHA-256), and Trivy v0.77.0 (SHA-256)
+# pinned to hashes verified 2026-12-10; upstream LICENSE verified 2026-12-11 (MIT / Apache-2.0).
+# Node 24 Action upgrades remain marked unverified until explicit human verification (git ls-remote + LICENSE).
+# Callers MUST pin this workflow by immutable 40-char commit SHA.
+
+name: Reusable Weekly Security Scan
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: "Node.js version to install (when lockfiles SPDX or npm audit is enabled)"
+        required: false
+        type: string
+        default: "22"
+      run-gitleaks:
+        description: "Run full-history Gitleaks secret scan (SHA-256 verified CLI)"
+        required: false
+        type: boolean
+        default: true
+      run-trivy:
+        description: "Run Trivy filesystem vulnerability and secret scan (SHA-256 verified CLI)"
+        required: false
+        type: boolean
+        default: true
+      trivy-severity:
+        description: "Comma-separated Trivy severities that fail the scan"
+        required: false
+        type: string
+        default: "HIGH,CRITICAL"
+      lockfiles:
+        description: "Optional comma-separated repo-relative package-lock.json paths for SPDX re-audit"
+        required: false
+        type: string
+        default: ""
+      allow-prod-spdx-extra:
+        description: "Optional comma-separated extra SPDX IDs for prod baseline (cannot override hard vetoes)"
+        required: false
+        type: string
+        default: ""
+      allow-prod-spdx-package-exceptions:
+        description: "Optional comma-separated scoped prod exceptions as SPDX_ID:package_name"
+        required: false
+        type: string
+        default: ""
+      allow-dev-spdx-extra:
+        description: "Optional comma-separated extra SPDX IDs for dev-only tools (cannot override global hard vetoes)"
+        required: false
+        type: string
+        default: ""
+      run-npm-audit:
+        description: "Optional production npm audit check on lockfile directories"
+        required: false
+        type: boolean
+        default: false
+      npm-audit-dirs:
+        description: "Comma-separated repo-relative directories for npm audit (when run-npm-audit is true)"
+        required: false
+        type: string
+        default: "."
+      npm-audit-level:
+        description: "Minimum npm audit severity level to fail (low, moderate, high, critical)"
+        required: false
+        type: string
+        default: "high"
+
+permissions:
+  contents: read
+
+jobs:
+  security-weekly:
+    name: Weekly Security Scan (<= 10m)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan secrets with Gitleaks CLI (SHA-256 verified, CI-only)
+        if: ${{ inputs.run-gitleaks }}
+        # Prohibits gitleaks/gitleaks-action (paid org license) and curl|sh.
+        # Upstream LICENSE for v8.30.1 verified 2026-12-11 (MIT).
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          if [[ ! "${GITLEAKS_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::GITLEAKS_SHA256 must be a verified 64-char hex SHA-256 checksum."
+            exit 2
+          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TARBALL="${TMP_DIR}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar --no-same-owner -xzf "${TARBALL}" -C "${TMP_DIR}" gitleaks
+          "${TMP_DIR}/gitleaks" version
+          "${TMP_DIR}/gitleaks" detect --source . --verbose --redact --no-banner
+
+      - name: Scan filesystem with Trivy CLI (SHA-256 verified, CI-only)
+        if: ${{ inputs.run-trivy }}
+        # Never use curl|sh or mutable action tags; verify release tarball checksum before extraction.
+        # Upstream LICENSE for v0.77.0 verified 2026-12-11 (Apache-2.0).
+        env:
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+          TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TRIVY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::TRIVY_SHA256 must be a verified 64-char hex SHA-256 checksum."
+            exit 2
+          fi
+          if [[ ! "${TRIVY_SEVERITY}" =~ ^(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL)(,(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL))*$ ]]; then
+            echo "::error::Invalid trivy-severity input."
+            exit 2
+          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TARBALL="${TMP_DIR}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar --no-same-owner -xzf "${TARBALL}" -C "${TMP_DIR}" trivy
+          "${TMP_DIR}/trivy" --version
+          "${TMP_DIR}/trivy" fs --scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 1 --ignore-unfixed .
+
+      - name: Setup Node.js (when SPDX or npm audit enabled)
+        if: ${{ inputs.lockfiles != '' || inputs.run-npm-audit }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Optional SPDX lockfile re-audit (fail-closed)
+        if: ${{ inputs.lockfiles != '' }}
+        env:
+          LOCKFILES: ${{ inputs.lockfiles }}
+          ALLOW_PROD_EXTRA: ${{ inputs.allow-prod-spdx-extra }}
+          ALLOW_PROD_PKG_EXCEPTIONS: ${{ inputs.allow-prod-spdx-package-exceptions }}
+          ALLOW_DEV_EXTRA: ${{ inputs.allow-dev-spdx-extra }}
+        run: |
+          set -euo pipefail
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const root = fs.realpathSync(process.cwd());
+          const baseProd = new Set(['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', '0BSD']);
+          const parseList = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
+          const HARD_VETO_ALL_RE = /^(?:A?GPL|SSPL|BUSL)(?:[-V0-9.+]|$)|^BSL-1\.1$|^CC-BY-NC|^UNLICENSED$/i;
+          const HARD_VETO_PROD_RE = /^(?:LGPL|MPL)(?:[-V0-9.+]|$)/i;
+          const SPDX_ID_RE = /^[A-Za-z0-9.+-]+$/;
+          const NPM_PKG_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+
+          const isHardVeto = (tok, isDev) => HARD_VETO_ALL_RE.test(tok) || (!isDev && HARD_VETO_PROD_RE.test(tok));
+
+          const prodExtra = parseList(process.env.ALLOW_PROD_EXTRA);
+          for (const tok of prodExtra) {
+            if (!SPDX_ID_RE.test(tok) || isHardVeto(tok, false)) {
+              console.error(`Invalid or hard-vetoed allow-prod-spdx-extra token: ${tok}`);
+              process.exit(2);
+            }
+          }
+          const devExtra = parseList(process.env.ALLOW_DEV_EXTRA);
+          for (const tok of devExtra) {
+            if (!SPDX_ID_RE.test(tok) || isHardVeto(tok, true)) {
+              console.error(`Invalid or hard-vetoed allow-dev-spdx-extra token: ${tok}`);
+              process.exit(2);
+            }
+          }
+          const prodPkgExceptions = new Map();
+          for (const entry of parseList(process.env.ALLOW_PROD_PKG_EXCEPTIONS)) {
+            const sep = entry.indexOf(':');
+            if (sep <= 0 || sep !== entry.lastIndexOf(':')) {
+              console.error(`Invalid allow-prod-spdx-package-exceptions entry: ${entry}`);
+              process.exit(2);
+            }
+            const spdxId = entry.slice(0, sep).trim();
+            const pkgName = entry.slice(sep + 1).trim();
+            if (!SPDX_ID_RE.test(spdxId) || !NPM_PKG_NAME_RE.test(pkgName) || pkgName.includes('..') || isHardVeto(spdxId, false)) {
+              console.error(`Invalid or hard-vetoed scoped exception: ${entry}`);
+              process.exit(2);
+            }
+            if (!prodPkgExceptions.has(spdxId)) prodPkgExceptions.set(spdxId, new Set());
+            prodPkgExceptions.get(spdxId).add(pkgName);
+          }
+
+          const prodAllowed = new Set([...baseProd, ...prodExtra]);
+          const devAllowed = new Set([...prodAllowed, ...devExtra]);
+          class SpdxSyntaxError extends Error {}
+
+          function matchesScopedProdException(token, pkgPath, pkgName) {
+            const allowedPkgs = prodPkgExceptions.get(token);
+            if (!allowedPkgs) return false;
+            for (const allowedPkg of allowedPkgs) {
+              const pathMatches = pkgPath === `node_modules/${allowedPkg}` || pkgPath.endsWith(`/node_modules/${allowedPkg}`);
+              if (pathMatches && (!pkgName || pkgName === allowedPkg)) return true;
+            }
+            return false;
+          }
+
+          function isAllowedToken(token, isDev, pkgPath, pkgName) {
+            if (isDev && devAllowed.has(token)) return true;
+            if (prodAllowed.has(token)) return true;
+            return matchesScopedProdException(token, pkgPath, pkgName);
+          }
+
+          function evaluateSpdx(expr, isDev, pkgPath, pkgName) {
+            const cleaned = String(expr || '').trim();
+            if (!cleaned) return { ok: false, reason: 'missing_license' };
+            const tokens = [];
+            let i = 0;
+            while (i < cleaned.length) {
+              const ch = cleaned[i];
+              if (/\s/.test(ch)) { i += 1; continue; }
+              if (ch === '(' || ch === ')') { tokens.push(ch); i += 1; continue; }
+              let j = i;
+              while (j < cleaned.length && !/[\s()]/.test(cleaned[j])) j += 1;
+              tokens.push(cleaned.slice(i, j));
+              i = j;
+            }
+            let pos = 0;
+            const parseOr = () => {
+              let left = parseAnd();
+              while (pos < tokens.length && tokens[pos] === 'OR') {
+                pos += 1;
+                const right = parseAnd();
+                left = left.ok ? left : right.ok ? right : left;
+              }
+              return left;
+            };
+            const parseAnd = () => {
+              let left = parsePrimary();
+              while (pos < tokens.length && tokens[pos] === 'AND') {
+                pos += 1;
+                const right = parsePrimary();
+                left = !left.ok ? left : !right.ok ? right : { ok: true, reason: 'ok' };
+              }
+              return left;
+            };
+            const parsePrimary = () => {
+              if (pos >= tokens.length) throw new SpdxSyntaxError('invalid_spdx_syntax');
+              const tok = tokens[pos];
+              if (tok === '(') {
+                pos += 1;
+                const inner = parseOr();
+                if (pos >= tokens.length || tokens[pos] !== ')') throw new SpdxSyntaxError('unbalanced_spdx_parens');
+                pos += 1;
+                return inner;
+              }
+              if (tok === ')' || tok === 'AND' || tok === 'OR' || tok === 'WITH') {
+                throw new SpdxSyntaxError(`unexpected_spdx_token:${tok}`);
+              }
+              pos += 1;
+              if (isHardVeto(tok, isDev)) return { ok: false, reason: `hard_veto:${tok}` };
+              if (!isAllowedToken(tok, isDev, pkgPath, pkgName)) return { ok: false, reason: `not_allowlisted:${tok}` };
+              return { ok: true, reason: 'ok' };
+            };
+            try {
+              const res = parseOr();
+              return pos === tokens.length ? res : { ok: false, reason: 'trailing_spdx_tokens' };
+            } catch (err) {
+              if (err instanceof SpdxSyntaxError) return { ok: false, reason: err.message };
+              throw err;
+            }
+          }
+
+          function readLockfileNoFollow(rel) {
+            if (rel.startsWith('/') || rel.startsWith('-') || rel.includes('..') || !/^[A-Za-z0-9_.][A-Za-z0-9._/-]*$/.test(rel)) {
+              throw new Error(`Unsafe repo-relative lockfile path: ${rel}`);
+            }
+            const full = path.resolve(root, rel);
+            const relNorm = path.relative(root, full);
+            if (relNorm === '..' || relNorm.startsWith('..' + path.sep) || path.isAbsolute(relNorm)) {
+              throw new Error(`Lockfile escapes workspace: ${rel}`);
+            }
+            let cur = root;
+            for (const seg of relNorm.split(path.sep).filter(Boolean)) {
+              cur = path.join(cur, seg);
+              if (fs.lstatSync(cur).isSymbolicLink()) throw new Error(`Symlink lockfile blocked: ${cur}`);
+            }
+            const fd = fs.openSync(full, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+            try {
+              if (!fs.fstatSync(fd).isFile()) throw new Error(`Lockfile is not a regular file: ${rel}`);
+              return fs.readFileSync(fd, 'utf8');
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+
+          function extractLicenseExpressions(meta) {
+            const exprs = [];
+            if (Object.prototype.hasOwnProperty.call(meta, 'license')) {
+              if (typeof meta.license !== 'string') return [];
+              const trimmed = meta.license.trim();
+              if (!trimmed) return [];
+              exprs.push(trimmed);
+            }
+            if (Object.prototype.hasOwnProperty.call(meta, 'licenses')) {
+              if (!Array.isArray(meta.licenses) || meta.licenses.length === 0) return [];
+              for (const item of meta.licenses) {
+                const val = typeof item === 'string' ? item.trim() : String(item?.type || '').trim();
+                if (!val) return [];
+                exprs.push(val);
+              }
+            }
+            return exprs;
+          }
+
+          const failures = [];
+          let checked = 0;
+          for (const rel of parseList(process.env.LOCKFILES)) {
+            let lock;
+            try {
+              lock = JSON.parse(readLockfileNoFollow(rel));
+            } catch (err) {
+              console.error(`Failed to read lockfile ${rel}: ${err.message}`);
+              process.exit(2);
+            }
+            if (!lock || typeof lock.lockfileVersion !== 'number' || !Number.isInteger(lock.lockfileVersion) || lock.lockfileVersion < 2 || !lock.packages || typeof lock.packages !== 'object' || Array.isArray(lock.packages)) {
+              console.error(`Invalid v2/v3 lockfile: ${rel}`);
+              process.exit(2);
+            }
+            const rootPkg = lock.packages[''] || {};
+            const rawWs = Array.isArray(rootPkg.workspaces) ? rootPkg.workspaces : Array.isArray(rootPkg.workspaces?.packages) ? rootPkg.workspaces.packages : [];
+            const wsMatchers = rawWs
+              .map((w) => String(w || '').trim().replace(/^\.\//, '').replace(/\/+$/, ''))
+              .filter(Boolean)
+              .map((pat) => new RegExp(`^${pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]+')}$`));
+            const isDeclaredWorkspace = (p) => wsMatchers.some((re) => re.test(p));
+
+            for (const [pkgPath, meta] of Object.entries(lock.packages)) {
+              if (!pkgPath) continue;
+              if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+                checked += 1;
+                failures.push({ lockfile: rel, package: pkgPath, reason: 'invalid_package_metadata' });
+                continue;
+              }
+              if (meta.link === true) {
+                const target = String(meta.resolved || '').replace(/^\.\//, '');
+                if (target && target !== pkgPath && isDeclaredWorkspace(target)) continue;
+              }
+              if (!pkgPath.includes('node_modules/') && !meta.resolved && isDeclaredWorkspace(pkgPath) && !Object.prototype.hasOwnProperty.call(meta, 'license') && !Object.prototype.hasOwnProperty.call(meta, 'licenses')) {
+                continue;
+              }
+              checked += 1;
+              const isDev = Boolean(meta.dev || meta.devOptional);
+              const pkgName = typeof meta.name === 'string' ? meta.name.trim() : '';
+              const exprs = extractLicenseExpressions(meta);
+              if (exprs.length === 0) {
+                failures.push({ lockfile: rel, package: pkgPath, env: isDev ? 'dev' : 'prod', license: 'MISSING', reason: 'missing_license' });
+                continue;
+              }
+              for (const expr of exprs) {
+                const verdict = evaluateSpdx(expr, isDev, pkgPath, pkgName);
+                if (!verdict.ok) {
+                  failures.push({ lockfile: rel, package: pkgPath, env: isDev ? 'dev' : 'prod', license: expr, reason: verdict.reason });
+                  break;
+                }
+              }
+            }
+          }
+          if (checked === 0) {
+            console.error('Fail-closed: 0 packages audited.');
+            process.exit(2);
+          }
+          console.log(JSON.stringify({ spdx_checked_packages: checked, failures_count: failures.length }, null, 2));
+          if (failures.length > 0) {
+            console.error('SPDX Policy Violations:', JSON.stringify(failures.slice(0, 30), null, 2));
+            process.exit(1);
+          }
+          EOF
+
+      - name: Optional production npm audit
+        if: ${{ inputs.run-npm-audit }}
+        env:
+          NPM_AUDIT_DIRS: ${{ inputs.npm-audit-dirs }}
+          NPM_AUDIT_LEVEL: ${{ inputs.npm-audit-level }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${NPM_AUDIT_LEVEL}" =~ ^(low|moderate|high|critical)$ ]]; then
+            echo "::error::Invalid npm-audit-level: ${NPM_AUDIT_LEVEL}"
+            exit 2
+          fi
+          SAFE_DIR_RE='^[A-Za-z0-9_.][A-Za-z0-9._/-]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_dir() {
+            local target="$1"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::npm-audit-dirs entry does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]] || [ ! -d "${resolved}" ]; then
+              echo "::error::npm-audit-dirs entry must be a real directory inside workspace (S6): ${target}"
+              exit 2
+            fi
+          }
+          AUDIT_DIRS=()
+          while IFS= read -r raw_line; do
+            raw_line="${raw_line%$'\r'}"
+            d="${raw_line#"${raw_line%%[![:space:]]*}"}"
+            d="${d%"${d##*[![:space:]]}"}"
+            [ -z "${d}" ] && continue
+            if [[ "${d}" == /* || "${d}" == -* || "${d}" == *".."* || ! "${d}" =~ ${SAFE_DIR_RE} ]]; then
+              echo "::error::Invalid repo-relative npm-audit-dirs entry: ${d}"
+              exit 2
+            fi
+            assert_confined_dir "${d}"
+            AUDIT_DIRS+=("${d}")
+          done < <(printf '%s\n' "${NPM_AUDIT_DIRS}" | tr ',' '\n')
+          if [ "${#AUDIT_DIRS[@]}" -eq 0 ]; then
+            echo "::error::npm-audit-dirs must contain at least one valid directory when run-npm-audit is true."
+            exit 2
+          fi
+          for d in "${AUDIT_DIRS[@]}"; do
+            npm --prefix "${d}" audit --omit=dev --audit-level="${NPM_AUDIT_LEVEL}"
+          done

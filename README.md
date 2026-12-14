@@ -10,8 +10,10 @@ Generic, hardened **Reusable Workflows** (`on: workflow_call`) for Node.js repos
 
 | Workflow | Trigger | Target SLO | Scope |
 | :--- | :---: | :---: | :--- |
-| `.github/workflows/ci-node-fast.yml` | `workflow_call` only | `< 90 s` (`< 30 s` docs-only) | `gitleaks` CLI `v8.30.1` (SHA-256, `mktemp`/`--no-same-owner`, `--verbose --redact`), optional Mermaid lint, hardened lockfile SPDX gate (`prod`/`dev` split + scoped `SPDX_ID:package_name` exceptions + copyleft hard veto), `npm ci --ignore-scripts` (default `true`), and fast unit tests (no browser download). |
+| `.github/workflows/ci-node-fast.yml` | `workflow_call` only | `< 90 s` (`< 30 s` docs-only) | `gitleaks` CLI `v8.30.1` (SHA-256, `mktemp`/`--no-same-owner`, `--verbose --redact`), optional Mermaid lint (supports spaces & `&` via comma/newline-separated targets), hardened lockfile SPDX gate (`prod`/`dev` split + scoped `SPDX_ID:package_name` exceptions + copyleft hard veto), optional `install-deps: false` + `node-test-files` (zero `npm ci` for self-contained Node tests), or `npm ci --ignore-scripts` + fast unit script. |
 | `.github/workflows/ci-node-full.yml` | `workflow_call` only | Full PR / `main` | `npm ci --ignore-scripts` (default `true`), validated build scripts, optional cached Playwright E2E, and `Trivy fs` `v0.77.0` vulnerability/secret scan (CLI binary verified by SHA-256 in isolated `mktemp` dir). |
+| `.github/workflows/ci-governance-generic.yml` | `workflow_call` only | `< 45 s` (`timeout 10m`) | 100% repo-agnostic Docs-as-Code & Governance CI: `gitleaks` CLI `v8.30.1` (SHA-256), optional `node --test` directory, eval harness runner, docs/registry drift check, Mermaid lint (spaces & `&` supported), and Markdown Dual Budget (`lines` & `bytes`, warn `>= 80%`, fail `> 100%`). |
+| `.github/workflows/security-weekly.yml` | `workflow_call` only | `<= 10 m` (`< 1%` Free quota) | Scheduled weekly security hygiene (`Gitleaks v8.30.1` full history + `Trivy fs v0.77.0` + optional SPDX lockfile re-audit and production `npm audit`). |
 
 ---
 
@@ -20,7 +22,7 @@ Generic, hardened **Reusable Workflows** (`on: workflow_call`) for Node.js repos
 > **Publication Gate (`H3`):** Creating the public GitHub repository and pushing this directory is strictly a **human-only action**. Before publishing, verify every placeholder and security control below.
 
 ### A. Pinned GitHub Actions (40-Char Immutable SHA) & Re-Verification
-Never leave `REPLACE_WITH_VERIFIED_SHA40` or mutable tags (`@v4`, `@main`) in production workflows. Both staging workflows are pinned to the immutable commit SHAs verified on **`2026-12-10`**:
+Never leave `REPLACE_WITH_VERIFIED_SHA40` or mutable tags (`@v4`, `@main`) in production workflows. All four reusable workflows are pinned to the immutable commit SHAs verified on **`2026-12-10`**:
 
 | Action | Tag | Pinned SHA-40 (`2026-12-10`) |
 | :--- | :---: | :--- |
@@ -36,7 +38,7 @@ git ls-remote --tags https://github.com/actions/setup-node.git 'refs/tags/v4*' |
 git ls-remote --tags https://github.com/actions/cache.git 'refs/tags/v4*' | tail -n 10
 ```
 
-*(Prefer the dereferenced `^{}` commit SHA when a tag is annotated.)*
+*(Prefer the dereferenced `^{}` commit SHA when a tag is annotated. Future upgrades to Node 24 Action majors remain explicitly **`unverified / H3-gated`** until human verification via `git ls-remote` + upstream `LICENSE` review on the exact tag.)*
 
 ### B. Pinned CLI Binary SHA-256 Checksums & Upstream `LICENSE` Check
 Both `gitleaks` and `trivy` are downloaded over HTTPS (`curl --proto '=https' --tlsv1.2`), verified via `sha256sum -c`, and extracted into an ephemeral `mktemp -d` directory with `tar --no-same-owner` (zero `curl | sh`, and **never** `gitleaks/gitleaks-action`, which requires a paid commercial license on GitHub Organizations):
@@ -111,6 +113,43 @@ jobs:
 ```
 
 *(Note: `ready_for_review` belongs strictly on the caller's `on.pull_request.types` — never inside reusable `on: workflow_call` — so Draft PRs trigger the `full` job automatically once marked ready.)*
+
+### Governance & Weekly Security Caller Examples
+
+```yaml
+# Governance / Docs-as-Code repository
+jobs:
+  governance:
+    uses: <owner>/pudu-ci-workflows/.github/workflows/ci-governance-generic.yml@<40-CHAR-COMMIT-SHA>
+    with:
+      node-version: "22"
+      node-test-dir: "tools"
+      mermaid-lint-script: "tools/lint-mermaid.mjs"
+      mermaid-lint-targets: |
+        docs/Architecture & Design
+        docs/PLAYBOOK.md
+      budget-dir: "core-docs"
+      budget-max-lines: 150
+      budget-max-bytes: 10000
+```
+
+```yaml
+# Weekly Security Hygiene (Monday 04:00 UTC · <= 10m · < 1% GitHub Free quota)
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  weekly-security:
+    uses: <owner>/pudu-ci-workflows/.github/workflows/security-weekly.yml@<40-CHAR-COMMIT-SHA>
+    with:
+      run-gitleaks: true
+      run-trivy: true
+```
 
 ---
 

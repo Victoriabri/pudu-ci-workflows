@@ -1,0 +1,435 @@
+# SPDX-License-Identifier: MIT
+# Generic Docs-as-Code & Governance CI Reusable Workflow (100% repo-agnostic, CI-only).
+# Supply-chain notice: Actions (SHA-40) and Gitleaks CLI v8.30.1 (SHA-256) pinned to hashes verified 2026-12-10.
+# Upstream LICENSE for Gitleaks v8.30.1 verified 2026-12-11 (MIT, exact tag refs/tags/v8.30.1).
+# Node 24 Action upgrades remain marked unverified until explicit human verification (git ls-remote + LICENSE).
+# Callers MUST pin this workflow by immutable 40-char commit SHA.
+
+name: Reusable Generic Governance CI
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: "Node.js version to install"
+        required: false
+        type: string
+        default: "22"
+      run-gitleaks:
+        description: "Scan repository history for secrets with SHA-256 verified Gitleaks CLI"
+        required: false
+        type: boolean
+        default: true
+      node-test-dir:
+        description: "Optional repo-relative directory containing *.test.mjs suites for 'node --test'"
+        required: false
+        type: string
+        default: ""
+      eval-script-path:
+        description: "Optional repo-relative path to a deterministic eval runner script (invoked with --pack)"
+        required: false
+        type: string
+        default: ""
+      eval-pack-dir:
+        description: "Repo-relative eval pack directory passed via --pack (supports spaces and '&')"
+        required: false
+        type: string
+        default: ""
+      registry-check-script:
+        description: "Optional repo-relative path to a docs/registry checker script (invoked with --root and --vault)"
+        required: false
+        type: string
+        default: ""
+      registry-root:
+        description: "Repo-relative registry directory passed via --root (supports spaces and '&')"
+        required: false
+        type: string
+        default: ""
+      registry-vault:
+        description: "Repo-relative vault root directory passed via --vault (default: '.')"
+        required: false
+        type: string
+        default: "."
+      mermaid-lint-script:
+        description: "Optional repo-relative path to a Node Mermaid linter script"
+        required: false
+        type: string
+        default: ""
+      mermaid-lint-targets:
+        description: "Comma- or newline-separated repo-relative paths for Mermaid lint (supports spaces and '&')"
+        required: false
+        type: string
+        default: ""
+      budget-dir:
+        description: "Optional repo-relative directory of Markdown files checked against Dual Budget (lines & bytes)"
+        required: false
+        type: string
+        default: ""
+      budget-max-lines:
+        description: "Maximum allowed lines per Markdown file in budget-dir (fail > limit)"
+        required: false
+        type: number
+        default: 150
+      budget-max-bytes:
+        description: "Maximum allowed bytes per Markdown file in budget-dir (fail > limit)"
+        required: false
+        type: number
+        default: 10000
+      budget-warn-pct:
+        description: "Early warning percentage threshold for Dual Budget (default: 80)"
+        required: false
+        type: number
+        default: 80
+
+permissions:
+  contents: read
+
+jobs:
+  governance:
+    name: Governance & Docs-as-Code Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan secrets with Gitleaks CLI (SHA-256 verified, CI-only)
+        if: ${{ inputs.run-gitleaks }}
+        # Prohibits gitleaks/gitleaks-action (paid org license) and curl|sh.
+        # CI-only security scanner; binary is never packaged or redistributed.
+        # Upstream LICENSE for v8.30.1 verified 2026-12-11 (MIT).
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          if [[ ! "${GITLEAKS_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::GITLEAKS_SHA256 must be a verified 64-char hex SHA-256 checksum."
+            exit 2
+          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TARBALL="${TMP_DIR}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar --no-same-owner -xzf "${TARBALL}" -C "${TMP_DIR}" gitleaks
+          "${TMP_DIR}/gitleaks" version
+          "${TMP_DIR}/gitleaks" detect --source . --verbose --redact --no-banner
+
+      - name: Setup Node.js
+        if: ${{ inputs.node-test-dir != '' || inputs.eval-script-path != '' || inputs.registry-check-script != '' || inputs.mermaid-lint-script != '' }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Run deterministic CLI unit tests (node --test)
+        if: ${{ inputs.node-test-dir != '' }}
+        env:
+          NODE_TEST_DIR: ${{ inputs.node-test-dir }}
+        run: |
+          set -euo pipefail
+          SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
+          if [[ "${NODE_TEST_DIR}" == /* || "${NODE_TEST_DIR}" == -* || "${NODE_TEST_DIR}" == *".."* || ! "${NODE_TEST_DIR}" =~ ${SAFE_PATH_RE} ]]; then
+            echo "::error::Invalid repo-relative node-test-dir."
+            exit 2
+          fi
+          assert_confined_path "${NODE_TEST_DIR}" "dir"
+          shopt -s nullglob
+          RAW_FILES=("${NODE_TEST_DIR}"/*.test.mjs)
+          TEST_FILES=()
+          for f in "${RAW_FILES[@]}"; do
+            assert_confined_path "${f}" "file"
+            TEST_FILES+=("${f}")
+          done
+          if [ "${#TEST_FILES[@]}" -eq 0 ]; then
+            echo "::error::No *.test.mjs files found in ${NODE_TEST_DIR}."
+            exit 2
+          fi
+          node --test -- "${TEST_FILES[@]}"
+
+      - name: Run deterministic eval harness
+        if: ${{ inputs.eval-script-path != '' }}
+        env:
+          EVAL_SCRIPT: ${{ inputs.eval-script-path }}
+          EVAL_PACK: ${{ inputs.eval-pack-dir }}
+        run: |
+          set -euo pipefail
+          SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
+          for val in "${EVAL_SCRIPT}" "${EVAL_PACK}"; do
+            if [ -z "${val}" ] || [[ "${val}" == /* || "${val}" == -* || "${val}" == *".."* || ! "${val}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Invalid or missing eval-script-path / eval-pack-dir."
+              exit 2
+            fi
+          done
+          assert_confined_path "${EVAL_SCRIPT}" "file"
+          assert_confined_path "${EVAL_PACK}" "dir"
+          node "${EVAL_SCRIPT}" --pack "${EVAL_PACK}"
+
+      - name: Run docs/registry drift check
+        if: ${{ inputs.registry-check-script != '' }}
+        env:
+          REG_SCRIPT: ${{ inputs.registry-check-script }}
+          REG_ROOT: ${{ inputs.registry-root }}
+          REG_VAULT: ${{ inputs.registry-vault }}
+        run: |
+          set -euo pipefail
+          SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
+          for val in "${REG_SCRIPT}" "${REG_ROOT}" "${REG_VAULT}"; do
+            if [ -z "${val}" ] || [[ "${val}" == /* || "${val}" == -* || "${val}" == *".."* || ! "${val}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Invalid or missing registry-check-script / registry-root / registry-vault."
+              exit 2
+            fi
+          done
+          assert_confined_path "${REG_SCRIPT}" "file"
+          assert_confined_path "${REG_ROOT}" "dir"
+          assert_confined_path "${REG_VAULT}" "dir"
+          node "${REG_SCRIPT}" --root "${REG_ROOT}" --vault "${REG_VAULT}"
+
+      - name: Run Mermaid diagram lint
+        if: ${{ inputs.mermaid-lint-script != '' }}
+        env:
+          MERMAID_SCRIPT: ${{ inputs.mermaid-lint-script }}
+          MERMAID_TARGETS: ${{ inputs.mermaid-lint-targets }}
+        run: |
+          set -euo pipefail
+          SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
+          if [[ "${MERMAID_SCRIPT}" == /* || "${MERMAID_SCRIPT}" == -* || "${MERMAID_SCRIPT}" == *".."* || ! "${MERMAID_SCRIPT}" =~ ${SAFE_PATH_RE} ]]; then
+            echo "::error::Invalid repo-relative mermaid-lint-script."
+            exit 2
+          fi
+          assert_confined_path "${MERMAID_SCRIPT}" "file"
+          TARGET_ARR=()
+          while IFS= read -r raw_line; do
+            raw_line="${raw_line%$'\r'}"
+            t="${raw_line#"${raw_line%%[![:space:]]*}"}"
+            t="${t%"${t##*[![:space:]]}"}"
+            [ -z "${t}" ] && continue
+            if [[ "${t}" == /* || "${t}" == -* || "${t}" == *".."* || ! "${t}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Invalid repo-relative mermaid-lint-targets entry: ${t}"
+              exit 2
+            fi
+            assert_confined_path "${t}" "any"
+            TARGET_ARR+=("${t}")
+          done < <(printf '%s\n' "${MERMAID_TARGETS}" | tr ',' '\n')
+          if [ "${#TARGET_ARR[@]}" -eq 0 ]; then
+            echo "::error::mermaid-lint-targets must not be empty."
+            exit 2
+          fi
+          node "${MERMAID_SCRIPT}" --root "${WS_REAL}" -- "${TARGET_ARR[@]}"
+
+      - name: Verify Markdown Dual Budget (lines and bytes, fail-closed)
+        if: ${{ inputs.budget-dir != '' }}
+        env:
+          BUDGET_DIR: ${{ inputs.budget-dir }}
+          MAX_LINES: ${{ inputs.budget-max-lines }}
+          MAX_BYTES: ${{ inputs.budget-max-bytes }}
+          WARN_PCT: ${{ inputs.budget-warn-pct }}
+        run: |
+          set -euo pipefail
+          SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          assert_confined_path() {
+            local target="$1"
+            local expected_type="$2"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Target path does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}" && "${resolved}" != "${WS_REAL}/"* ]]; then
+              echo "::error::Path escapes workspace boundary (S6): ${target}"
+              exit 2
+            fi
+            if [ "${expected_type}" = "file" ] && [ ! -f "${resolved}" ]; then
+              echo "::error::Expected regular file: ${target}"
+              exit 2
+            elif [ "${expected_type}" = "dir" ] && [ ! -d "${resolved}" ]; then
+              echo "::error::Expected directory: ${target}"
+              exit 2
+            fi
+          }
+          if [[ "${BUDGET_DIR}" == /* || "${BUDGET_DIR}" == -* || "${BUDGET_DIR}" == *".."* || ! "${BUDGET_DIR}" =~ ${SAFE_PATH_RE} ]]; then
+            echo "::error::Invalid repo-relative budget-dir."
+            exit 2
+          fi
+          if [[ ! "${MAX_LINES}" =~ ^[1-9][0-9]*$ || ! "${MAX_BYTES}" =~ ^[1-9][0-9]*$ || ! "${WARN_PCT}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::budget-max-lines, budget-max-bytes, and budget-warn-pct must be positive integers."
+            exit 2
+          fi
+          assert_confined_path "${BUDGET_DIR}" "dir"
+          shopt -s nullglob
+          MD_FILES=("${BUDGET_DIR}"/*.md)
+          if [ "${#MD_FILES[@]}" -eq 0 ]; then
+            echo "::error::No Markdown files found in ${BUDGET_DIR}."
+            exit 2
+          fi
+          FAILED=0
+          for f in "${MD_FILES[@]}"; do
+            if [[ ! "${f}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Unsafe Markdown filename in budget-dir (blocked to prevent annotation injection)."
+              exit 2
+            fi
+            assert_confined_path "${f}" "file"
+            lines="$(wc -l < "${f}" | tr -d '[:space:]')"
+            bytes="$(wc -c < "${f}" | tr -d '[:space:]')"
+            lines_pct="$(( (lines * 100) / MAX_LINES ))"
+            bytes_pct="$(( (bytes * 100) / MAX_BYTES ))"
+            echo "${f}: ${lines}/${MAX_LINES} lines (${lines_pct}%), ${bytes}/${MAX_BYTES} bytes (${bytes_pct}%)"
+            if [ "${lines}" -gt "${MAX_LINES}" ] || [ "${bytes}" -gt "${MAX_BYTES}" ]; then
+              echo "::error file=${f}::Exceeds Dual Budget (<= ${MAX_LINES} lines AND <= ${MAX_BYTES} bytes)"
+              FAILED=1
+            elif [ "${lines_pct}" -ge "${WARN_PCT}" ] || [ "${bytes_pct}" -ge "${WARN_PCT}" ]; then
+              echo "::warning file=${f}::Approaching Dual Budget (>= ${WARN_PCT}%)"
+            fi
+          done
+          if [ "${FAILED}" -ne 0 ]; then
+            exit 1
+          fi

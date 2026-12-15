@@ -91,12 +91,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Scan secrets with Gitleaks CLI (SHA-256 verified, CI-only)
+        id: gitleaks
         if: ${{ inputs.run-gitleaks }}
         # Prohibits gitleaks/gitleaks-action (paid org license) and curl|sh.
         # CI-only security scanner; binary is never packaged or redistributed.
@@ -121,12 +123,14 @@ jobs:
           "${TMP_DIR}/gitleaks" detect --source . --verbose --redact --no-banner
 
       - name: Setup Node.js
+        id: setup_node
         if: ${{ inputs.node-test-dir != '' || inputs.eval-script-path != '' || inputs.registry-check-script != '' || inputs.mermaid-lint-script != '' }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ inputs.node-version }}
 
       - name: Run deterministic CLI unit tests (node --test)
+        id: node_tests
         if: ${{ inputs.node-test-dir != '' }}
         env:
           NODE_TEST_DIR: ${{ inputs.node-test-dir }}
@@ -185,6 +189,7 @@ jobs:
           node --test -- "${TEST_FILES[@]}"
 
       - name: Run deterministic eval harness
+        id: eval_harness
         if: ${{ inputs.eval-script-path != '' }}
         env:
           EVAL_SCRIPT: ${{ inputs.eval-script-path }}
@@ -236,6 +241,7 @@ jobs:
           node "${EVAL_SCRIPT}" --pack "${EVAL_PACK}"
 
       - name: Run docs/registry drift check
+        id: registry_check
         if: ${{ inputs.registry-check-script != '' }}
         env:
           REG_SCRIPT: ${{ inputs.registry-check-script }}
@@ -289,6 +295,7 @@ jobs:
           node "${REG_SCRIPT}" --root "${REG_ROOT}" --vault "${REG_VAULT}"
 
       - name: Run Mermaid diagram lint
+        id: mermaid_lint
         if: ${{ inputs.mermaid-lint-script != '' }}
         env:
           MERMAID_SCRIPT: ${{ inputs.mermaid-lint-script }}
@@ -354,6 +361,7 @@ jobs:
           node "${MERMAID_SCRIPT}" --root "${WS_REAL}" -- "${TARGET_ARR[@]}"
 
       - name: Verify Markdown Dual Budget (lines and bytes, fail-closed)
+        id: dual_budget
         if: ${{ inputs.budget-dir != '' }}
         env:
           BUDGET_DIR: ${{ inputs.budget-dir }}
@@ -412,6 +420,11 @@ jobs:
             exit 2
           fi
           FAILED=0
+          FILES_CHECKED=0
+          MAX_LINES_PCT=0
+          MAX_BYTES_PCT=0
+          WARN_COUNT=0
+          FAIL_COUNT=0
           for f in "${MD_FILES[@]}"; do
             if [[ ! "${f}" =~ ${SAFE_PATH_RE} ]]; then
               echo "::error::Unsafe Markdown filename in budget-dir (blocked to prevent annotation injection)."
@@ -422,14 +435,168 @@ jobs:
             bytes="$(wc -c < "${f}" | tr -d '[:space:]')"
             lines_pct="$(( (lines * 100) / MAX_LINES ))"
             bytes_pct="$(( (bytes * 100) / MAX_BYTES ))"
+            FILES_CHECKED=$(( FILES_CHECKED + 1 ))
+            if [ "${lines_pct}" -gt "${MAX_LINES_PCT}" ]; then
+              MAX_LINES_PCT="${lines_pct}"
+            fi
+            if [ "${bytes_pct}" -gt "${MAX_BYTES_PCT}" ]; then
+              MAX_BYTES_PCT="${bytes_pct}"
+            fi
             echo "${f}: ${lines}/${MAX_LINES} lines (${lines_pct}%), ${bytes}/${MAX_BYTES} bytes (${bytes_pct}%)"
             if [ "${lines}" -gt "${MAX_LINES}" ] || [ "${bytes}" -gt "${MAX_BYTES}" ]; then
               echo "::error file=${f}::Exceeds Dual Budget (<= ${MAX_LINES} lines AND <= ${MAX_BYTES} bytes)"
               FAILED=1
+              FAIL_COUNT=$(( FAIL_COUNT + 1 ))
             elif [ "${lines_pct}" -ge "${WARN_PCT}" ] || [ "${bytes_pct}" -ge "${WARN_PCT}" ]; then
               echo "::warning file=${f}::Approaching Dual Budget (>= ${WARN_PCT}%)"
+              WARN_COUNT=$(( WARN_COUNT + 1 ))
             fi
           done
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            if [ -L "${GITHUB_OUTPUT}" ] || { [ -e "${GITHUB_OUTPUT}" ] && [ ! -f "${GITHUB_OUTPUT}" ]; }; then
+              echo "::error::GITHUB_OUTPUT must be a regular file (symlink/non-regular blocked, S6)."
+              exit 2
+            fi
+            {
+              printf 'files_checked=%s\n' "${FILES_CHECKED}"
+              printf 'max_lines_pct=%s\n' "${MAX_LINES_PCT}"
+              printf 'max_bytes_pct=%s\n' "${MAX_BYTES_PCT}"
+              printf 'warn_count=%s\n' "${WARN_COUNT}"
+              printf 'fail_count=%s\n' "${FAIL_COUNT}"
+            } >> "${GITHUB_OUTPUT}"
+          fi
           if [ "${FAILED}" -ne 0 ]; then
             exit 1
           fi
+
+      - name: Publish CI Step Summary
+        id: step_summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_NODE_OUTCOME: ${{ steps.setup_node.outcome }}
+          GITLEAKS_OUTCOME: ${{ steps.gitleaks.outcome }}
+          NODE_TESTS_OUTCOME: ${{ steps.node_tests.outcome }}
+          EVAL_HARNESS_OUTCOME: ${{ steps.eval_harness.outcome }}
+          REGISTRY_CHECK_OUTCOME: ${{ steps.registry_check.outcome }}
+          MERMAID_LINT_OUTCOME: ${{ steps.mermaid_lint.outcome }}
+          DUAL_BUDGET_OUTCOME: ${{ steps.dual_budget.outcome }}
+          RUN_GITLEAKS: ${{ inputs.run-gitleaks }}
+          HAS_NODE_TESTS: ${{ inputs.node-test-dir != '' }}
+          HAS_EVAL: ${{ inputs.eval-script-path != '' }}
+          HAS_REGISTRY: ${{ inputs.registry-check-script != '' }}
+          HAS_MERMAID: ${{ inputs.mermaid-lint-script != '' }}
+          HAS_BUDGET: ${{ inputs.budget-dir != '' }}
+          BUDGET_FILES_CHECKED: ${{ steps.dual_budget.outputs.files_checked }}
+          BUDGET_MAX_LINES_PCT: ${{ steps.dual_budget.outputs.max_lines_pct }}
+          BUDGET_MAX_BYTES_PCT: ${{ steps.dual_budget.outputs.max_bytes_pct }}
+          BUDGET_WARN_COUNT: ${{ steps.dual_budget.outputs.warn_count }}
+          BUDGET_FAIL_COUNT: ${{ steps.dual_budget.outputs.fail_count }}
+          BUDGET_MAX_LINES: ${{ inputs.budget-max-lines }}
+          BUDGET_MAX_BYTES: ${{ inputs.budget-max-bytes }}
+          BUDGET_WARN_PCT: ${{ inputs.budget-warn-pct }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "::warning::GITHUB_STEP_SUMMARY is not set; skipping summary output."
+            exit 0
+          fi
+          if [ -L "${GITHUB_STEP_SUMMARY}" ] || { [ -e "${GITHUB_STEP_SUMMARY}" ] && [ ! -f "${GITHUB_STEP_SUMMARY}" ]; }; then
+            echo "::error::GITHUB_STEP_SUMMARY must be a regular file (symlink/non-regular blocked, S6)."
+            exit 2
+          fi
+
+          norm_outcome() {
+            case "${1:-}" in
+              success|failure|cancelled|skipped) printf '%s' "${1}" ;;
+              *) printf 'unknown' ;;
+            esac
+          }
+
+          norm_job_status() {
+            case "${1:-}" in
+              success|failure|cancelled) printf '%s' "${1}" ;;
+              *) printf 'unknown' ;;
+            esac
+          }
+
+          badge_for() {
+            case "${1:-}" in
+              success)   printf '✅ PASS' ;;
+              failure)   printf '❌ FAIL' ;;
+              cancelled) printf '⚠️ CANCELLED' ;;
+              skipped)   printf '⏭️ SKIPPED' ;;
+              *)         printf '⚪ UNKNOWN' ;;
+            esac
+          }
+
+          is_nonneg_int() {
+            [[ "${1:-}" =~ ^(0|[1-9][0-9]{0,6})$ ]]
+          }
+
+          is_pos_int() {
+            [[ "${1:-}" =~ ^[1-9][0-9]{0,6}$ ]]
+          }
+
+          gate_detail() {
+            local configured="${1:-}"
+            local outcome="${2:-}"
+            local active_label="${3:-}"
+            if [ "${outcome}" = "skipped" ] && [ "${configured}" != "true" ]; then
+              printf 'Not configured'
+            else
+              printf '%s' "${active_label}"
+            fi
+          }
+
+          job_st="$(norm_job_status "${JOB_STATUS:-}")"
+          checkout_st="$(norm_outcome "${CHECKOUT_OUTCOME:-}")"
+          setup_node_st="$(norm_outcome "${SETUP_NODE_OUTCOME:-}")"
+          gitleaks_st="$(norm_outcome "${GITLEAKS_OUTCOME:-}")"
+          node_tests_st="$(norm_outcome "${NODE_TESTS_OUTCOME:-}")"
+          eval_st="$(norm_outcome "${EVAL_HARNESS_OUTCOME:-}")"
+          registry_st="$(norm_outcome "${REGISTRY_CHECK_OUTCOME:-}")"
+          mermaid_st="$(norm_outcome "${MERMAID_LINT_OUTCOME:-}")"
+          budget_st="$(norm_outcome "${DUAL_BUDGET_OUTCOME:-}")"
+
+          gitleaks_detail="$(gate_detail "${RUN_GITLEAKS:-}" "${gitleaks_st}" "SHA-256 verified CLI")"
+          node_tests_detail="$(gate_detail "${HAS_NODE_TESTS:-}" "${node_tests_st}" "Deterministic test directory")"
+          eval_detail="$(gate_detail "${HAS_EVAL:-}" "${eval_st}" "Deterministic eval pack")"
+          registry_detail="$(gate_detail "${HAS_REGISTRY:-}" "${registry_st}" "Docs/registry drift check")"
+          mermaid_detail="$(gate_detail "${HAS_MERMAID:-}" "${mermaid_st}" "Diagram syntax & density")"
+
+          budget_badge="$(badge_for "${budget_st}")"
+          budget_detail="N/A"
+          if [ "${budget_st}" = "skipped" ] && [ "${HAS_BUDGET:-}" != "true" ]; then
+            budget_detail="Not configured"
+          elif is_nonneg_int "${BUDGET_FILES_CHECKED:-}" && is_nonneg_int "${BUDGET_MAX_LINES_PCT:-}" && is_nonneg_int "${BUDGET_MAX_BYTES_PCT:-}" && is_nonneg_int "${BUDGET_WARN_COUNT:-}" && is_nonneg_int "${BUDGET_FAIL_COUNT:-}"; then
+            if [ "${budget_st}" = "success" ] && [ "${BUDGET_WARN_COUNT}" -gt 0 ]; then
+              budget_badge="⚠️ PASS (warn)"
+            fi
+            budget_detail="Max lines: \`${BUDGET_MAX_LINES_PCT}%\` · Max bytes: \`${BUDGET_MAX_BYTES_PCT}%\` (files: \`${BUDGET_FILES_CHECKED}\`, warn: \`${BUDGET_WARN_COUNT}\`, exceeded: \`${BUDGET_FAIL_COUNT}\`"
+            if is_pos_int "${BUDGET_MAX_LINES:-}" && is_pos_int "${BUDGET_MAX_BYTES:-}" && is_pos_int "${BUDGET_WARN_PCT:-}"; then
+              budget_detail="${budget_detail}, limits: \`<=${BUDGET_MAX_LINES}\` L / \`<=${BUDGET_MAX_BYTES}\` B, warn \`>=${BUDGET_WARN_PCT}%\`)"
+            else
+              budget_detail="${budget_detail})"
+            fi
+          elif [ "${budget_st}" = "failure" ]; then
+            budget_detail="Failed before scan (N/A)"
+          elif [ "${budget_st}" = "cancelled" ]; then
+            budget_detail="Cancelled before scan (N/A)"
+          fi
+
+          {
+            printf '### Governance & Docs-as-Code CI Summary — %s\n\n' "$(badge_for "${job_st}")"
+            if [ "${checkout_st}" = "failure" ] || [ "${checkout_st}" = "cancelled" ] || [ "${setup_node_st}" = "failure" ] || [ "${setup_node_st}" = "cancelled" ]; then
+              printf '> ⚠️ **Pre-gate setup issue:** Checkout = %s · Setup Node.js = %s\n\n' "$(badge_for "${checkout_st}")" "$(badge_for "${setup_node_st}")"
+            fi
+            printf '| Gate | Status | Details |\n'
+            printf '| :--- | :---: | :--- |\n'
+            printf '| **Gitleaks** | %s | %s |\n' "$(badge_for "${gitleaks_st}")" "${gitleaks_detail}"
+            printf '| **node --test** | %s | %s |\n' "$(badge_for "${node_tests_st}")" "${node_tests_detail}"
+            printf '| **Eval Harness** | %s | %s |\n' "$(badge_for "${eval_st}")" "${eval_detail}"
+            printf '| **Registry Check** | %s | %s |\n' "$(badge_for "${registry_st}")" "${registry_detail}"
+            printf '| **Mermaid Lint** | %s | %s |\n' "$(badge_for "${mermaid_st}")" "${mermaid_detail}"
+            printf '| **Dual Budget** | %s | %s |\n\n' "${budget_badge}" "${budget_detail}"
+          } >> "${GITHUB_STEP_SUMMARY}"

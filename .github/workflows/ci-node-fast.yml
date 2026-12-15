@@ -86,12 +86,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Scan secrets with Gitleaks CLI (SHA-256 verified, CI-only)
+        id: gitleaks
         # Prohibits gitleaks/gitleaks-action (paid org license) and curl|sh.
         # CI-only security scanner; binary is never packaged or redistributed.
         # Upstream LICENSE for v8.30.1 verified 2026-12-11 (MIT).
@@ -115,6 +117,7 @@ jobs:
           "${TMP_DIR}/gitleaks" detect --source . --verbose --redact --no-banner
 
       - name: Setup Node.js
+        id: setup_node
         if: ${{ !inputs.docs-only || inputs.mermaid-lint-path != '' }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -122,6 +125,7 @@ jobs:
           cache: ${{ (!inputs.docs-only && inputs.run-unit-tests && inputs.install-deps) && 'npm' || '' }}
 
       - name: Run optional Mermaid lint
+        id: mermaid_lint
         if: ${{ inputs.mermaid-lint-path != '' }}
         env:
           MERMAID_LINT_PATH: ${{ inputs.mermaid-lint-path }}
@@ -187,6 +191,7 @@ jobs:
           node "${MERMAID_LINT_PATH}" --root "${WS_REAL}" -- "${TARGET_ARR[@]}"
 
       - name: Verify SPDX license policy on lockfiles (fail-closed)
+        id: spdx_gate
         if: ${{ !inputs.docs-only }}
         env:
           LOCKFILES: ${{ inputs.lockfiles }}
@@ -513,6 +518,7 @@ jobs:
           EOF
 
       - name: Install dependencies (deterministic npm ci)
+        id: install_deps
         if: ${{ !inputs.docs-only && inputs.run-unit-tests && inputs.install-deps }}
         env:
           IGNORE_SCRIPTS: ${{ inputs.ignore-scripts }}
@@ -528,6 +534,7 @@ jobs:
           fi
 
       - name: Run fast unit tests (npm script)
+        id: unit_tests_npm
         if: ${{ !inputs.docs-only && inputs.run-unit-tests && inputs.node-test-files == '' }}
         env:
           UNIT_TEST_SCRIPT: ${{ inputs.unit-test-script }}
@@ -540,6 +547,7 @@ jobs:
           npm run -- "${UNIT_TEST_SCRIPT}"
 
       - name: Run self-contained Node test files (node --test)
+        id: unit_tests_node
         if: ${{ !inputs.docs-only && inputs.run-unit-tests && inputs.node-test-files != '' }}
         env:
           NODE_TEST_FILES: ${{ inputs.node-test-files }}
@@ -589,3 +597,131 @@ jobs:
             exit 2
           fi
           node --test --test-concurrency=4 -- "${TEST_ARR[@]}"
+
+      - name: Publish CI Step Summary
+        id: step_summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_NODE_OUTCOME: ${{ steps.setup_node.outcome }}
+          GITLEAKS_OUTCOME: ${{ steps.gitleaks.outcome }}
+          MERMAID_LINT_OUTCOME: ${{ steps.mermaid_lint.outcome }}
+          SPDX_GATE_OUTCOME: ${{ steps.spdx_gate.outcome }}
+          INSTALL_DEPS_OUTCOME: ${{ steps.install_deps.outcome }}
+          UNIT_TESTS_NPM_OUTCOME: ${{ steps.unit_tests_npm.outcome }}
+          UNIT_TESTS_NODE_OUTCOME: ${{ steps.unit_tests_node.outcome }}
+          DOCS_ONLY: ${{ inputs.docs-only }}
+          RUN_UNIT_TESTS: ${{ inputs.run-unit-tests }}
+          INSTALL_DEPS_ENABLED: ${{ inputs.install-deps }}
+          HAS_MERMAID: ${{ inputs.mermaid-lint-path != '' }}
+          HAS_NODE_TEST_FILES: ${{ inputs.node-test-files != '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "::warning::GITHUB_STEP_SUMMARY is not set; skipping summary output."
+            exit 0
+          fi
+          if [ -L "${GITHUB_STEP_SUMMARY}" ] || { [ -e "${GITHUB_STEP_SUMMARY}" ] && [ ! -f "${GITHUB_STEP_SUMMARY}" ]; }; then
+            echo "::error::GITHUB_STEP_SUMMARY must be a regular file (symlink/non-regular blocked, S6)."
+            exit 2
+          fi
+
+          norm_outcome() {
+            case "${1:-}" in
+              success|failure|cancelled|skipped) printf '%s' "${1}" ;;
+              *) printf 'unknown' ;;
+            esac
+          }
+
+          norm_job_status() {
+            case "${1:-}" in
+              success|failure|cancelled) printf '%s' "${1}" ;;
+              *) printf 'unknown' ;;
+            esac
+          }
+
+          badge_for() {
+            case "${1:-}" in
+              success)   printf '✅ PASS' ;;
+              failure)   printf '❌ FAIL' ;;
+              cancelled) printf '⚠️ CANCELLED' ;;
+              skipped)   printf '⏭️ SKIPPED' ;;
+              *)         printf '⚪ UNKNOWN' ;;
+            esac
+          }
+
+          job_st="$(norm_job_status "${JOB_STATUS:-}")"
+          checkout_st="$(norm_outcome "${CHECKOUT_OUTCOME:-}")"
+          setup_node_st="$(norm_outcome "${SETUP_NODE_OUTCOME:-}")"
+          gitleaks_st="$(norm_outcome "${GITLEAKS_OUTCOME:-}")"
+          mermaid_st="$(norm_outcome "${MERMAID_LINT_OUTCOME:-}")"
+          spdx_st="$(norm_outcome "${SPDX_GATE_OUTCOME:-}")"
+          install_st="$(norm_outcome "${INSTALL_DEPS_OUTCOME:-}")"
+          npm_st="$(norm_outcome "${UNIT_TESTS_NPM_OUTCOME:-}")"
+          node_st="$(norm_outcome "${UNIT_TESTS_NODE_OUTCOME:-}")"
+
+          mermaid_detail="Diagram syntax & density"
+          if [ "${mermaid_st}" = "skipped" ] && [ "${HAS_MERMAID:-}" != "true" ]; then
+            mermaid_detail="Not configured"
+          fi
+
+          spdx_detail="Lockfile policy (fail-closed)"
+          if [ "${spdx_st}" = "skipped" ] && [ "${DOCS_ONLY:-}" = "true" ]; then
+            spdx_detail="Docs-only skip"
+          fi
+
+          install_suffix=""
+          if [ "${INSTALL_DEPS_ENABLED:-}" = "false" ]; then
+            install_suffix=" (install-deps: false)"
+          fi
+
+          if [ "${install_st}" = "unknown" ] || [ "${npm_st}" = "unknown" ] || [ "${node_st}" = "unknown" ]; then
+            fast_tests_st="unknown"
+            fast_tests_detail="Unrecognized step outcome"
+          elif [ "${install_st}" = "failure" ] || [ "${install_st}" = "cancelled" ]; then
+            fast_tests_st="${install_st}"
+            fast_tests_detail="npm ci ${install_st}"
+          elif [ "${npm_st}" != "skipped" ] && [ "${node_st}" != "skipped" ]; then
+            if [ "${npm_st}" = "failure" ] || [ "${node_st}" = "failure" ]; then
+              fast_tests_st="failure"
+            elif [ "${npm_st}" = "cancelled" ] || [ "${node_st}" = "cancelled" ]; then
+              fast_tests_st="cancelled"
+            else
+              fast_tests_st="success"
+            fi
+            fast_tests_detail="Multiple test runners executed"
+          elif [ "${npm_st}" != "skipped" ]; then
+            fast_tests_st="${npm_st}"
+            fast_tests_detail="npm script${install_suffix}"
+          elif [ "${node_st}" != "skipped" ]; then
+            fast_tests_st="${node_st}"
+            fast_tests_detail="\`node --test\`${install_suffix}"
+          elif [ "${install_st}" = "success" ]; then
+            fast_tests_st="skipped"
+            fast_tests_detail="Deps installed, tests skipped"
+          else
+            fast_tests_st="skipped"
+            if [ "${DOCS_ONLY:-}" = "true" ]; then
+              fast_tests_detail="Docs-only skip"
+            elif [ "${RUN_UNIT_TESTS:-}" = "false" ]; then
+              fast_tests_detail="Disabled (run-unit-tests: false)"
+            elif [ "${HAS_NODE_TEST_FILES:-}" = "true" ]; then
+              fast_tests_detail="Skipped before \`node --test\`"
+            else
+              fast_tests_detail="Skipped before tests"
+            fi
+          fi
+
+          {
+            printf '### Node.js Fast Lane CI Summary — %s\n\n' "$(badge_for "${job_st}")"
+            if [ "${checkout_st}" = "failure" ] || [ "${checkout_st}" = "cancelled" ] || [ "${setup_node_st}" = "failure" ] || [ "${setup_node_st}" = "cancelled" ]; then
+              printf '> ⚠️ **Pre-gate setup issue:** Checkout = %s · Setup Node.js = %s\n\n' "$(badge_for "${checkout_st}")" "$(badge_for "${setup_node_st}")"
+            fi
+            printf '| Gate | Status | Details |\n'
+            printf '| :--- | :---: | :--- |\n'
+            printf '| **Gitleaks** | %s | SHA-256 verified CLI |\n' "$(badge_for "${gitleaks_st}")"
+            printf '| **Mermaid Lint** | %s | %s |\n' "$(badge_for "${mermaid_st}")" "${mermaid_detail}"
+            printf '| **SPDX Gate** | %s | %s |\n' "$(badge_for "${spdx_st}")" "${spdx_detail}"
+            printf '| **Fast Tests** | %s | %s |\n\n' "$(badge_for "${fast_tests_st}")" "${fast_tests_detail}"
+          } >> "${GITHUB_STEP_SUMMARY}"

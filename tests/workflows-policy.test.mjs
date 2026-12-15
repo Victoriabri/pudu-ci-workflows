@@ -66,29 +66,44 @@ test("all 4 reusable workflows exist, have SPDX MIT, workflow_call, contents:rea
     }
     assert.ok(usesCount >= 1, `${file} should have at least one pinned action`);
 
-    // Zero GitHub Actions expression interpolation (${{ ... }}) inside run: blocks
+    // Zero GitHub Actions expression interpolation (${{ ... }}) inside run: blocks (block scalars and single-line)
     const lines = content.split(/\r?\n/);
     let inRun = false;
     let runIndent = 0;
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      const mRun = line.match(/^(\s*)run:\s*\|/);
-      if (mRun) {
-        inRun = true;
-        runIndent = mRun[1].length;
-        continue;
-      }
-      if (inRun) {
-        if (line.trim() === "") continue;
-        const curIndent = line.match(/^(\s*)/)[1].length;
-        if (curIndent <= runIndent) {
-          inRun = false;
-        } else {
+      if (!inRun) {
+        const mBlock = line.match(/^(\s*)run:\s*[|>][+-]?\s*(?:#.*)?$/);
+        if (mBlock) {
+          inRun = true;
+          runIndent = mBlock[1].length;
+          continue;
+        }
+        const mInline = line.match(/^\s*run:\s+(.+)$/);
+        if (mInline) {
           assert.ok(
-            !line.includes("${{"),
-            `${file}:${i + 1} must not interpolate \${{ }} inside run: block`
+            !mInline[1].includes("${{"),
+            `${file}:${i + 1} must not interpolate \${{ }} inside single-line run:`
           );
         }
+        continue;
+      }
+      if (line.trim() === "") continue;
+      const curIndent = line.match(/^(\s*)/)[1].length;
+      if (curIndent <= runIndent) {
+        inRun = false;
+        const mInline = line.match(/^\s*run:\s+(.+)$/);
+        if (mInline) {
+          assert.ok(
+            !mInline[1].includes("${{"),
+            `${file}:${i + 1} must not interpolate \${{ }} inside single-line run:`
+          );
+        }
+      } else {
+        assert.ok(
+          !line.includes("${{"),
+          `${file}:${i + 1} must not interpolate \${{ }} inside run: block`
+        );
       }
     }
 
@@ -279,5 +294,622 @@ test("YAML workflow files parse cleanly with python3 PyYAML (safe_load)", (t) =>
     assert.equal(okCount, 4, `expected 4 YAML_OK lines, got ${okCount}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// Pure-Node (0-deps) extractor for GitHub Actions workflow steps (handles id, if, env, and block run: scripts).
+function extractWorkflowSteps(yamlText) {
+  const lines = yamlText.split(/\r?\n/);
+  const steps = [];
+  let inSteps = false;
+  let stepsIndent = 0;
+  let current = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!inSteps) {
+      const mSteps = line.match(/^(\s*)steps:\s*$/);
+      if (mSteps) {
+        inSteps = true;
+        stepsIndent = mSteps[1].length;
+      }
+      continue;
+    }
+    if (line.trim() !== "" && !line.trim().startsWith("#")) {
+      const ind = line.match(/^(\s*)/)[1].length;
+      if (ind <= stepsIndent && !line.trim().startsWith("-")) {
+        inSteps = false;
+        continue;
+      }
+    }
+    const mStart = line.match(/^(\s*)-\s+name:\s*(.+?)\s*$/);
+    if (mStart && mStart[1].length > stepsIndent) {
+      current = {
+        name: mStart[2],
+        id: null,
+        ifExpr: null,
+        continueOnError: null,
+        env: {},
+        run: null,
+        itemIndent: mStart[1].length,
+      };
+      steps.push(current);
+      continue;
+    }
+    if (!current) continue;
+
+    const propIndent = current.itemIndent + 2;
+    const mId = line.match(/^(\s*)id:\s*([A-Za-z0-9_-]+)\s*$/);
+    if (mId && mId[1].length === propIndent) {
+      current.id = mId[2];
+      continue;
+    }
+    const mIf = line.match(/^(\s*)if:\s*(.+?)\s*$/);
+    if (mIf && mIf[1].length === propIndent) {
+      current.ifExpr = mIf[2];
+      continue;
+    }
+    const mCoe = line.match(/^(\s*)continue-on-error:\s*(.+?)\s*$/);
+    if (mCoe && mCoe[1].length === propIndent) {
+      current.continueOnError = mCoe[2];
+      continue;
+    }
+    const mEnv = line.match(/^(\s*)env:\s*$/);
+    if (mEnv && mEnv[1].length === propIndent) {
+      let j = i + 1;
+      while (j < lines.length) {
+        const eline = lines[j];
+        if (eline.trim() === "" || eline.trim().startsWith("#")) {
+          j += 1;
+          continue;
+        }
+        const eind = eline.match(/^(\s*)/)[1].length;
+        if (eind <= propIndent) break;
+        const kv = eline.match(/^\s*([A-Z0-9_]+):\s*(.+?)\s*$/);
+        if (kv) {
+          current.env[kv[1]] = kv[2];
+        }
+        j += 1;
+      }
+      i = j - 1;
+      continue;
+    }
+    const mRun = line.match(/^(\s*)run:\s*\|[+-]?\s*$/);
+    if (mRun && mRun[1].length === propIndent) {
+      const rawBlock = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        const rline = lines[j];
+        if (rline.trim() === "") {
+          rawBlock.push("");
+          j += 1;
+          continue;
+        }
+        const rind = rline.match(/^(\s*)/)[1].length;
+        if (rind <= propIndent) break;
+        rawBlock.push(rline);
+        j += 1;
+      }
+      while (rawBlock.length > 0 && rawBlock[rawBlock.length - 1] === "") rawBlock.pop();
+      const firstNonEmpty = rawBlock.find((l) => l.trim() !== "");
+      const blockIndent = firstNonEmpty ? firstNonEmpty.match(/^(\s*)/)[1].length : propIndent + 2;
+      current.run = rawBlock.map((l) => (l.length >= blockIndent ? l.slice(blockIndent) : l)).join("\n") + "\n";
+      i = j - 1;
+    }
+  }
+  return steps;
+}
+
+function runBashScript(scriptText, { cwd, env }) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-run-"));
+  const scriptFile = path.join(tmp, "step.sh");
+  try {
+    fs.writeFileSync(scriptFile, scriptText, { mode: 0o700 });
+    try {
+      const stdout = execFileSync("bash", [scriptFile], {
+        cwd,
+        env: { PATH: process.env.PATH, ...env },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return { status: 0, stdout, stderr: "" };
+    } catch (err) {
+      return {
+        status: err.status ?? 1,
+        stdout: String(err.stdout || ""),
+        stderr: String(err.stderr || ""),
+      };
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function parseGithubOutput(filePath) {
+  const out = {};
+  if (!fs.existsSync(filePath)) return out;
+  for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
+    const idx = line.indexOf("=");
+    if (idx > 0) {
+      out[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+  }
+  return out;
+}
+
+test("ci-governance-generic.yml and ci-node-fast.yml wire step_summary safely (unique IDs, if: always(), 0 continue-on-error, bash -n)", () => {
+  const targets = [
+    {
+      file: "ci-governance-generic.yml",
+      expectedIds: [
+        "checkout",
+        "gitleaks",
+        "setup_node",
+        "node_tests",
+        "eval_harness",
+        "registry_check",
+        "mermaid_lint",
+        "dual_budget",
+        "step_summary",
+      ],
+      expectedDualBudgetOutputs: ["files_checked", "max_lines_pct", "max_bytes_pct", "warn_count", "fail_count"],
+    },
+    {
+      file: "ci-node-fast.yml",
+      expectedIds: [
+        "checkout",
+        "gitleaks",
+        "setup_node",
+        "mermaid_lint",
+        "spdx_gate",
+        "install_deps",
+        "unit_tests_npm",
+        "unit_tests_node",
+        "step_summary",
+      ],
+      expectedDualBudgetOutputs: [],
+    },
+  ];
+
+  const forbiddenRawInputsInSummary = [
+    "inputs.budget-dir",
+    "inputs.node-test-dir",
+    "inputs.eval-script-path",
+    "inputs.eval-pack-dir",
+    "inputs.registry-check-script",
+    "inputs.registry-root",
+    "inputs.registry-vault",
+    "inputs.mermaid-lint-script",
+    "inputs.mermaid-lint-path",
+    "inputs.mermaid-lint-targets",
+    "inputs.unit-test-script",
+    "inputs.node-version",
+    "inputs.lockfiles",
+    "inputs.node-test-files",
+  ];
+
+  for (const spec of targets) {
+    const content = fs.readFileSync(path.join(WORKFLOWS_DIR, spec.file), "utf8");
+    assert.ok(!/^\s*continue-on-error\s*:/m.test(content), `${spec.file} must not mask failures with continue-on-error`);
+
+    const steps = extractWorkflowSteps(content);
+    const ids = steps.map((s) => s.id);
+    assert.deepEqual(ids, spec.expectedIds, `${spec.file} step IDs mismatch`);
+    assert.equal(new Set(ids).size, ids.length, `${spec.file} has duplicate step IDs`);
+
+    const summaryStep = steps.find((s) => s.id === "step_summary");
+    assert.ok(summaryStep, `${spec.file} missing step_summary`);
+    assert.equal(summaryStep.ifExpr, "always()", `${spec.file} step_summary must use if: always()`);
+    assert.ok(summaryStep.run, `${spec.file} step_summary missing run block`);
+
+    const priorIds = new Set(ids.slice(0, ids.indexOf("step_summary")));
+    const dualBudgetStep = steps.find((s) => s.id === "dual_budget");
+
+    for (const [envKey, envVal] of Object.entries(summaryStep.env)) {
+      // Never pass raw string path/script inputs directly into summary env (only boolean comparisons like `!= ''` allowed)
+      for (const rawInput of forbiddenRawInputsInSummary) {
+        if (envVal.includes(rawInput)) {
+          assert.match(
+            envVal,
+            /!=\s*''/,
+            `${spec.file} step_summary env ${envKey} must only pass boolean check for ${rawInput}, got: ${envVal}`
+          );
+        }
+      }
+
+      const mOutcome = envVal.match(/^\$\{\{\s*steps\.([a-z0-9_-]+)\.outcome\s*\}\}$/);
+      if (mOutcome) {
+        assert.ok(priorIds.has(mOutcome[1]), `${spec.file} step_summary references unknown step id: ${mOutcome[1]}`);
+      }
+      const mOut = envVal.match(/^\$\{\{\s*steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_]+)\s*\}\}$/);
+      if (mOut) {
+        assert.ok(priorIds.has(mOut[1]), `${spec.file} step_summary outputs ref unknown step id: ${mOut[1]}`);
+        assert.equal(mOut[1], "dual_budget");
+        assert.ok(
+          spec.expectedDualBudgetOutputs.includes(mOut[2]),
+          `${spec.file} unexpected dual_budget output key: ${mOut[2]}`
+        );
+        assert.ok(
+          dualBudgetStep.run.includes(`printf '${mOut[2]}=%s\\n'`),
+          `${spec.file} dual_budget does not emit output key: ${mOut[2]}`
+        );
+      }
+    }
+
+    // Validate bash syntax (-n) of extracted step_summary (and dual_budget when present)
+    const scriptsToCheck = [summaryStep, ...(dualBudgetStep ? [dualBudgetStep] : [])];
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-bashn-"));
+    try {
+      for (const s of scriptsToCheck) {
+        const p = path.join(tmp, `${s.id}.sh`);
+        fs.writeFileSync(p, s.run, { mode: 0o700 });
+        execFileSync("bash", ["-n", p], { stdio: ["ignore", "pipe", "pipe"] });
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+});
+
+test("ci-governance-generic.yml chains real dual_budget -> GITHUB_OUTPUT -> step_summary offline (pass, warn, fail 151/150, early-exit, security)", () => {
+  const content = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-governance-generic.yml"), "utf8");
+  const steps = extractWorkflowSteps(content);
+  const dualBudgetRun = steps.find((s) => s.id === "dual_budget").run;
+  const summaryRun = steps.find((s) => s.id === "step_summary").run;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-gov-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-gov-out-"));
+  try {
+    const budgetDir = path.join(tmp, "core");
+    fs.mkdirSync(budgetDir, { recursive: true });
+
+    const runSummary = (summaryPath, overrides = {}) =>
+      runBashScript(summaryRun, {
+        cwd: tmp,
+        env: {
+          GITHUB_STEP_SUMMARY: summaryPath,
+          JOB_STATUS: "success",
+          CHECKOUT_OUTCOME: "success",
+          SETUP_NODE_OUTCOME: "success",
+          GITLEAKS_OUTCOME: "success",
+          NODE_TESTS_OUTCOME: "success",
+          EVAL_HARNESS_OUTCOME: "success",
+          REGISTRY_CHECK_OUTCOME: "success",
+          MERMAID_LINT_OUTCOME: "success",
+          DUAL_BUDGET_OUTCOME: "success",
+          RUN_GITLEAKS: "true",
+          HAS_NODE_TESTS: "true",
+          HAS_EVAL: "true",
+          HAS_REGISTRY: "true",
+          HAS_MERMAID: "true",
+          HAS_BUDGET: "true",
+          BUDGET_MAX_LINES: "150",
+          BUDGET_MAX_BYTES: "10000",
+          BUDGET_WARN_PCT: "80",
+          ...overrides,
+        },
+      });
+
+    // 1. PASS (< 80%) + append-only preservation
+    fs.writeFileSync(path.join(budgetDir, "a.md"), "line\n".repeat(30));
+    const ghOut1 = path.join(tmp, "out1.txt");
+    const sum1 = path.join(tmp, "summary1.md");
+    fs.writeFileSync(sum1, "<!-- existing caller summary -->\n");
+    const dbPass = runBashScript(dualBudgetRun, {
+      cwd: tmp,
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: ghOut1,
+        BUDGET_DIR: "core",
+        MAX_LINES: "150",
+        MAX_BYTES: "10000",
+        WARN_PCT: "80",
+      },
+    });
+    assert.equal(dbPass.status, 0, dbPass.stderr);
+    const out1 = parseGithubOutput(ghOut1);
+    assert.deepEqual(out1, {
+      files_checked: "1",
+      max_lines_pct: "20",
+      max_bytes_pct: "1",
+      warn_count: "0",
+      fail_count: "0",
+    });
+    const resSum1 = runSummary(sum1, {
+      BUDGET_FILES_CHECKED: out1.files_checked,
+      BUDGET_MAX_LINES_PCT: out1.max_lines_pct,
+      BUDGET_MAX_BYTES_PCT: out1.max_bytes_pct,
+      BUDGET_WARN_COUNT: out1.warn_count,
+      BUDGET_FAIL_COUNT: out1.fail_count,
+    });
+    assert.equal(resSum1.status, 0, resSum1.stderr);
+    const md1 = fs.readFileSync(sum1, "utf8");
+    assert.ok(md1.startsWith("<!-- existing caller summary -->\n"), "Must append (>>) without truncating");
+    assert.ok(md1.includes("### Governance & Docs-as-Code CI Summary — ✅ PASS"));
+    for (const gate of ["Gitleaks", "node --test", "Eval Harness", "Registry Check", "Mermaid Lint", "Dual Budget"]) {
+      assert.ok(md1.includes(`| **${gate}** | ✅ PASS |`), `Missing PASS row for ${gate}`);
+    }
+    assert.ok(md1.includes("Max lines: `20%` · Max bytes: `1%` (files: `1`, warn: `0`, exceeded: `0`"));
+
+    // 2. WARN (>= 80% and <= 100%)
+    fs.writeFileSync(path.join(budgetDir, "b.md"), "line\n".repeat(126)); // 84%
+    const ghOut2 = path.join(tmp, "out2.txt");
+    const sum2 = path.join(tmp, "summary2.md");
+    const dbWarn = runBashScript(dualBudgetRun, {
+      cwd: tmp,
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: ghOut2,
+        BUDGET_DIR: "core",
+        MAX_LINES: "150",
+        MAX_BYTES: "10000",
+        WARN_PCT: "80",
+      },
+    });
+    assert.equal(dbWarn.status, 0, dbWarn.stderr);
+    const out2 = parseGithubOutput(ghOut2);
+    assert.equal(out2.warn_count, "1");
+    assert.equal(out2.fail_count, "0");
+    assert.equal(out2.max_lines_pct, "84");
+    const resSum2 = runSummary(sum2, {
+      BUDGET_FILES_CHECKED: out2.files_checked,
+      BUDGET_MAX_LINES_PCT: out2.max_lines_pct,
+      BUDGET_MAX_BYTES_PCT: out2.max_bytes_pct,
+      BUDGET_WARN_COUNT: out2.warn_count,
+      BUDGET_FAIL_COUNT: out2.fail_count,
+    });
+    assert.equal(resSum2.status, 0);
+    const md2 = fs.readFileSync(sum2, "utf8");
+    assert.ok(md2.includes("| **Dual Budget** | ⚠️ PASS (warn) |"));
+    assert.ok(md2.includes("Max lines: `84%`"));
+
+    // 3. FAIL (151/150 lines -> integer division 100%, MUST still write GITHUB_OUTPUT before exit 1)
+    fs.writeFileSync(path.join(budgetDir, "c.md"), "line\n".repeat(151));
+    const ghOut3 = path.join(tmp, "out3.txt");
+    const sum3 = path.join(tmp, "summary3.md");
+    const dbFail = runBashScript(dualBudgetRun, {
+      cwd: tmp,
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: ghOut3,
+        BUDGET_DIR: "core",
+        MAX_LINES: "150",
+        MAX_BYTES: "10000",
+        WARN_PCT: "80",
+      },
+    });
+    assert.equal(dbFail.status, 1);
+    const out3 = parseGithubOutput(ghOut3);
+    assert.equal(out3.fail_count, "1");
+    assert.equal(out3.max_lines_pct, "100");
+    const resSum3 = runSummary(sum3, {
+      JOB_STATUS: "failure",
+      DUAL_BUDGET_OUTCOME: "failure",
+      BUDGET_FILES_CHECKED: out3.files_checked,
+      BUDGET_MAX_LINES_PCT: out3.max_lines_pct,
+      BUDGET_MAX_BYTES_PCT: out3.max_bytes_pct,
+      BUDGET_WARN_COUNT: out3.warn_count,
+      BUDGET_FAIL_COUNT: out3.fail_count,
+    });
+    assert.equal(resSum3.status, 0);
+    const md3 = fs.readFileSync(sum3, "utf8");
+    assert.ok(md3.includes("### Governance & Docs-as-Code CI Summary — ❌ FAIL"));
+    assert.ok(md3.includes("| **Dual Budget** | ❌ FAIL | Max lines: `100%`"));
+    assert.ok(md3.includes("exceeded: `1`"));
+
+    // 4. Early-exit (0 .md files -> exit 2, no GITHUB_OUTPUT) + pre-gate setup failure
+    const emptyDir = path.join(tmp, "empty-core");
+    fs.mkdirSync(emptyDir, { recursive: true });
+    const ghOut4 = path.join(tmp, "out4.txt");
+    const dbEarly = runBashScript(dualBudgetRun, {
+      cwd: tmp,
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: ghOut4,
+        BUDGET_DIR: "empty-core",
+        MAX_LINES: "150",
+        MAX_BYTES: "10000",
+        WARN_PCT: "80",
+      },
+    });
+    assert.equal(dbEarly.status, 2);
+    const sum4 = path.join(tmp, "summary4.md");
+    const resSum4 = runSummary(sum4, {
+      JOB_STATUS: "failure",
+      CHECKOUT_OUTCOME: "failure",
+      SETUP_NODE_OUTCOME: "skipped",
+      DUAL_BUDGET_OUTCOME: "failure",
+      BUDGET_FILES_CHECKED: "",
+      BUDGET_MAX_LINES_PCT: "",
+      BUDGET_MAX_BYTES_PCT: "",
+      BUDGET_WARN_COUNT: "",
+      BUDGET_FAIL_COUNT: "",
+    });
+    assert.equal(resSum4.status, 0);
+    const md4 = fs.readFileSync(sum4, "utf8");
+    assert.ok(md4.includes("Pre-gate setup issue"));
+    assert.ok(md4.includes("Failed before scan (N/A)"));
+
+    // 5. Hostile env strings -> strict allowlist / N/A fallback (zero injection)
+    const sum5 = path.join(tmp, "summary5.md");
+    const resSum5 = runSummary(sum5, {
+      JOB_STATUS: "success | <script>alert(1)</script>",
+      GITLEAKS_OUTCOME: "success\n| **Injected** | ✅ PASS |",
+      BUDGET_MAX_LINES_PCT: "08; rm -rf /",
+      BUDGET_FILES_CHECKED: "1",
+      BUDGET_MAX_BYTES_PCT: "10",
+      BUDGET_WARN_COUNT: "0",
+      BUDGET_FAIL_COUNT: "0",
+    });
+    assert.equal(resSum5.status, 0);
+    const md5 = fs.readFileSync(sum5, "utf8");
+    assert.ok(!md5.includes("<script>"));
+    assert.ok(!md5.includes("Injected"));
+    assert.ok(!md5.includes("rm -rf"));
+    assert.ok(md5.includes("⚪ UNKNOWN"));
+    assert.ok(md5.includes("| **Dual Budget** | ✅ PASS | N/A |"));
+
+    // 6. Empty GITHUB_STEP_SUMMARY -> warning + exit 0
+    const resEmpty = runSummary("", {});
+    assert.equal(resEmpty.status, 0);
+    assert.match(resEmpty.stdout, /::warning::GITHUB_STEP_SUMMARY is not set/);
+
+    // 7. Symlink, dangling symlink, and directory targets -> fail-closed exit 2 (external target untouched/not created)
+    const extTarget = path.join(outside, "sentinel.txt");
+    fs.writeFileSync(extTarget, "DO_NOT_TOUCH\n");
+    const symExisting = path.join(tmp, "sym-existing.md");
+    fs.symlinkSync(extTarget, symExisting);
+    const danglingTarget = path.join(outside, "never-create.txt");
+    const symDangling = path.join(tmp, "sym-dangling.md");
+    fs.symlinkSync(danglingTarget, symDangling);
+    const dirTarget = path.join(tmp, "dir-target");
+    fs.mkdirSync(dirTarget);
+
+    for (const badPath of [symExisting, symDangling, dirTarget]) {
+      const rSum = runSummary(badPath, {});
+      assert.equal(rSum.status, 2, `Expected exit 2 for summary target: ${badPath}`);
+      const rOut = runBashScript(dualBudgetRun, {
+        cwd: tmp,
+        env: {
+          GITHUB_WORKSPACE: tmp,
+          GITHUB_OUTPUT: badPath,
+          BUDGET_DIR: "core",
+          MAX_LINES: "150",
+          MAX_BYTES: "10000",
+          WARN_PCT: "80",
+        },
+      });
+      assert.equal(rOut.status, 2, `Expected exit 2 for GITHUB_OUTPUT target: ${badPath}`);
+    }
+    assert.equal(fs.readFileSync(extTarget, "utf8"), "DO_NOT_TOUCH\n");
+    assert.equal(fs.existsSync(danglingTarget), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("ci-node-fast.yml executes real step_summary offline across Fast Tests precedence, docs-only, setup fail, and symlink checks", () => {
+  const content = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8");
+  const steps = extractWorkflowSteps(content);
+  const summaryRun = steps.find((s) => s.id === "step_summary").run;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-fast-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-fast-out-"));
+  try {
+    const runFastSummary = (summaryPath, overrides = {}) =>
+      runBashScript(summaryRun, {
+        cwd: tmp,
+        env: {
+          GITHUB_STEP_SUMMARY: summaryPath,
+          JOB_STATUS: "success",
+          CHECKOUT_OUTCOME: "success",
+          SETUP_NODE_OUTCOME: "success",
+          GITLEAKS_OUTCOME: "success",
+          MERMAID_LINT_OUTCOME: "skipped",
+          SPDX_GATE_OUTCOME: "success",
+          INSTALL_DEPS_OUTCOME: "skipped",
+          UNIT_TESTS_NPM_OUTCOME: "skipped",
+          UNIT_TESTS_NODE_OUTCOME: "success",
+          DOCS_ONLY: "false",
+          RUN_UNIT_TESTS: "true",
+          INSTALL_DEPS_ENABLED: "false",
+          HAS_MERMAID: "false",
+          HAS_NODE_TEST_FILES: "true",
+          ...overrides,
+        },
+      });
+
+    // 1. All PASS (node --test, install-deps: false) + append-only
+    const s1 = path.join(tmp, "s1.md");
+    fs.writeFileSync(s1, "prior\n");
+    const r1 = runFastSummary(s1);
+    assert.equal(r1.status, 0, r1.stderr);
+    const md1 = fs.readFileSync(s1, "utf8");
+    assert.ok(md1.startsWith("prior\n"));
+    assert.ok(md1.includes("### Node.js Fast Lane CI Summary — ✅ PASS"));
+    assert.ok(md1.includes("| **Gitleaks** | ✅ PASS | SHA-256 verified CLI |"));
+    assert.ok(md1.includes("| **Mermaid Lint** | ⏭️ SKIPPED | Not configured |"));
+    assert.ok(md1.includes("| **SPDX Gate** | ✅ PASS | Lockfile policy (fail-closed) |"));
+    assert.ok(md1.includes("| **Fast Tests** | ✅ PASS | `node --test` (install-deps: false) |"));
+
+    // 2. docs-only: true -> SPDX & Fast Tests SKIPPED (Docs-only skip)
+    const s2 = path.join(tmp, "s2.md");
+    const r2 = runFastSummary(s2, {
+      SETUP_NODE_OUTCOME: "skipped",
+      SPDX_GATE_OUTCOME: "skipped",
+      UNIT_TESTS_NODE_OUTCOME: "skipped",
+      DOCS_ONLY: "true",
+      INSTALL_DEPS_ENABLED: "true",
+      HAS_NODE_TEST_FILES: "false",
+    });
+    assert.equal(r2.status, 0);
+    const md2 = fs.readFileSync(s2, "utf8");
+    assert.ok(md2.includes("| **SPDX Gate** | ⏭️ SKIPPED | Docs-only skip |"));
+    assert.ok(md2.includes("| **Fast Tests** | ⏭️ SKIPPED | Docs-only skip |"));
+
+    // 3. install_deps failure MUST NOT be masked as SKIPPED
+    const s3 = path.join(tmp, "s3.md");
+    const r3 = runFastSummary(s3, {
+      JOB_STATUS: "failure",
+      INSTALL_DEPS_OUTCOME: "failure",
+      UNIT_TESTS_NPM_OUTCOME: "skipped",
+      UNIT_TESTS_NODE_OUTCOME: "skipped",
+      INSTALL_DEPS_ENABLED: "true",
+      HAS_NODE_TEST_FILES: "false",
+    });
+    assert.equal(r3.status, 0);
+    const md3 = fs.readFileSync(s3, "utf8");
+    assert.ok(md3.includes("### Node.js Fast Lane CI Summary — ❌ FAIL"));
+    assert.ok(md3.includes("| **Fast Tests** | ❌ FAIL | npm ci failure |"));
+
+    // 4. setup_node failure -> explicit Pre-gate setup alert
+    const s4 = path.join(tmp, "s4.md");
+    const r4 = runFastSummary(s4, {
+      JOB_STATUS: "failure",
+      SETUP_NODE_OUTCOME: "failure",
+      SPDX_GATE_OUTCOME: "skipped",
+      UNIT_TESTS_NODE_OUTCOME: "skipped",
+    });
+    assert.equal(r4.status, 0);
+    const md4 = fs.readFileSync(s4, "utf8");
+    assert.ok(md4.includes("Pre-gate setup issue"));
+    assert.ok(md4.includes("Setup Node.js = ❌ FAIL"));
+
+    // 5. Hostile env strings -> UNKNOWN (zero injection)
+    const s5 = path.join(tmp, "s5.md");
+    const r5 = runFastSummary(s5, {
+      UNIT_TESTS_NPM_OUTCOME: "success | injected",
+    });
+    assert.equal(r5.status, 0);
+    const md5 = fs.readFileSync(s5, "utf8");
+    assert.ok(!md5.includes("injected"));
+    assert.ok(md5.includes("| **Fast Tests** | ⚪ UNKNOWN | Unrecognized step outcome |"));
+
+    // 6. Empty GITHUB_STEP_SUMMARY -> exit 0 + warning
+    const rEmpty = runFastSummary("");
+    assert.equal(rEmpty.status, 0);
+    assert.match(rEmpty.stdout, /::warning::GITHUB_STEP_SUMMARY is not set/);
+
+    // 7. Symlink, dangling symlink, and directory -> fail-closed exit 2
+    const extTarget = path.join(outside, "sentinel.txt");
+    fs.writeFileSync(extTarget, "INTACT\n");
+    const symExisting = path.join(tmp, "sym-existing.md");
+    fs.symlinkSync(extTarget, symExisting);
+    const danglingTarget = path.join(outside, "never-create.txt");
+    const symDangling = path.join(tmp, "sym-dangling.md");
+    fs.symlinkSync(danglingTarget, symDangling);
+    const dirTarget = path.join(tmp, "dir-target");
+    fs.mkdirSync(dirTarget);
+
+    for (const badPath of [symExisting, symDangling, dirTarget]) {
+      const rBad = runFastSummary(badPath);
+      assert.equal(rBad.status, 2, `Expected exit 2 for bad summary path: ${badPath}`);
+    }
+    assert.equal(fs.readFileSync(extTarget, "utf8"), "INTACT\n");
+    assert.equal(fs.existsSync(danglingTarget), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });

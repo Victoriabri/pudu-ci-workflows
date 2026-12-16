@@ -913,3 +913,54 @@ test("ci-node-fast.yml executes real step_summary offline across Fast Tests prec
     fs.rmSync(outside, { recursive: true, force: true });
   }
 });
+
+test("ci-node-fast.yml and security-weekly.yml enforce identical SPDX HARD_VETO_ALL_RE and HARD_VETO_PROD_RE", () => {
+  const fast = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8");
+  const weekly = fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8");
+
+  const extractRegex = (src, name) => {
+    const m = src.match(new RegExp(`const ${name} = \\/(.+)\\/([a-z]*);`));
+    assert.ok(m, `Missing ${name}`);
+    return { pattern: m[1], flags: m[2], re: new RegExp(m[1], m[2]) };
+  };
+
+  const fastAll = extractRegex(fast, "HARD_VETO_ALL_RE");
+  const weeklyAll = extractRegex(weekly, "HARD_VETO_ALL_RE");
+  assert.equal(fastAll.pattern, weeklyAll.pattern);
+  assert.equal(fastAll.flags, weeklyAll.flags);
+
+  const fastProd = extractRegex(fast, "HARD_VETO_PROD_RE");
+  const weeklyProd = extractRegex(weekly, "HARD_VETO_PROD_RE");
+  assert.equal(fastProd.pattern, weeklyProd.pattern);
+  assert.equal(fastProd.flags, weeklyProd.flags);
+
+  const mustBlockAll = [
+    "GPL-3.0-only",
+    "AGPL-3.0-or-later",
+    "SSPL-1.0",
+    "BUSL-1.1",
+    "FSL-1.1-MIT",
+    "EUPL-1.2",
+    "CPAL-1.0",
+    "OSL-3.0",
+    "BSL-1.1",
+    "Elastic-2.0",
+    "PolyForm-Noncommercial-1.0.0",
+    "CC-BY-NC-4.0",
+    "CC-BY-ND-4.0",
+    "CC-BY-SA-4.0",
+    "UNLICENSED",
+  ];
+  for (const id of mustBlockAll) {
+    assert.equal(fastAll.re.test(id), true, `Expected HARD_VETO_ALL_RE to block ${id}`);
+  }
+
+  const mustAllowAll = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "BSL-1.0", "CC-BY-4.0", "MPL-2.0"];
+  for (const id of mustAllowAll) {
+    assert.equal(fastAll.re.test(id), false, `Expected HARD_VETO_ALL_RE not to block ${id}`);
+  }
+
+  for (const id of ["LGPL-2.1-only", "LGPL-3.0-or-later", "MPL-2.0"]) {
+    assert.equal(fastProd.re.test(id), true, `Expected HARD_VETO_PROD_RE to block ${id}`);
+  }
+});

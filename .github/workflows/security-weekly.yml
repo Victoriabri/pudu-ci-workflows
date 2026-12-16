@@ -154,7 +154,7 @@ jobs:
           const root = fs.realpathSync(process.cwd());
           const baseProd = new Set(['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', '0BSD']);
           const parseList = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
-          const HARD_VETO_ALL_RE = /^(?:A?GPL|SSPL|BUSL)(?:[-V0-9.+]|$)|^BSL-1\.1$|^CC-BY-NC|^UNLICENSED$/i;
+          const HARD_VETO_ALL_RE = /^(?:(?:A?GPL|SSPL|BUSL|FSL|EUPL|CPAL|OSL)(?:[-V0-9.+]|$)|BSL-1\.1$|Elastic-2\.0$|PolyForm-[A-Za-z0-9.+-]+$|CC-BY-(?:NC|ND|SA)(?:[-0-9.+]|$)|UNLICENSED$)/i;
           const HARD_VETO_PROD_RE = /^(?:LGPL|MPL)(?:[-V0-9.+]|$)/i;
           const SPDX_ID_RE = /^[A-Za-z0-9.+-]+$/;
           const NPM_PKG_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;

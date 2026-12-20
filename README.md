@@ -10,10 +10,10 @@ Generic, hardened **Reusable Workflows** (`on: workflow_call`) for Node.js repos
 
 | Workflow | Trigger | Target SLO | Scope |
 | :--- | :---: | :---: | :--- |
-| `.github/workflows/ci-node-fast.yml` | `workflow_call` only | `< 90 s` (`< 30 s` docs-only) | `gitleaks` CLI `v8.30.1` (SHA-256, `mktemp`/`--no-same-owner`, `--verbose --redact`), optional Mermaid lint (supports spaces & `&` via comma/newline-separated targets), hardened lockfile SPDX gate (`prod`/`dev` split + scoped `SPDX_ID:package_name` exceptions + copyleft hard veto), optional `install-deps: false` + `node-test-files` (zero `npm ci` for self-contained Node tests), or `npm ci --ignore-scripts` + fast unit script, plus deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`). |
+| `.github/workflows/ci-node-fast.yml` | `workflow_call` only | `< 90 s` (`< 30 s` docs-only) | `gitleaks` CLI `v8.30.1` (SHA-256, `mktemp`/`--no-same-owner`, `--verbose --redact`), optional Mermaid lint (supports spaces & `&` via comma/newline-separated targets), hardened lockfile SPDX gate (`prod`/`dev` split + scoped `SPDX_ID:package_name` exceptions + copyleft hard veto + optional `strict-provenance` npmjs/SRI checks + optional deterministic CycloneDX 1.5 JSON `sbom-out`), optional `install-deps: false` + `node-test-files` (zero `npm ci` for self-contained Node tests), or `npm ci --ignore-scripts` + fast unit script, plus deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`). |
 | `.github/workflows/ci-node-full.yml` | `workflow_call` only | Full PR / `main` | `npm ci --ignore-scripts` (default `true`), validated build scripts, optional cached Playwright E2E, and `Trivy fs` `v0.77.0` vulnerability/secret scan (CLI binary verified by SHA-256 in isolated `mktemp` dir). |
 | `.github/workflows/ci-governance-generic.yml` | `workflow_call` only | `< 45 s` (`timeout 10m`) | 100% repo-agnostic Docs-as-Code & Governance CI: `gitleaks` CLI `v8.30.1` (SHA-256), optional `node --test` directory, eval harness runner, docs/registry drift check, Mermaid lint (spaces & `&` supported), Markdown Dual Budget (`lines` & `bytes`, warn `>= 80%`, fail `> 100%`), and deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`). |
-| `.github/workflows/security-weekly.yml` | `workflow_call` only | `<= 10 m` (`< 1%` Free quota) | Scheduled weekly security hygiene (`Gitleaks v8.30.1` full history + `Trivy fs v0.77.0` + optional SPDX lockfile re-audit and production `npm audit`). |
+| `.github/workflows/security-weekly.yml` | `workflow_call` only | `<= 10 m` (`< 1%` Free quota) | Scheduled weekly security hygiene (`Gitleaks v8.30.1` full history + `Trivy fs v0.77.0` + optional SPDX lockfile re-audit with `strict-provenance` and CycloneDX 1.5 `sbom-out`, plus optional production `npm audit`). |
 
 ---
 
@@ -101,6 +101,8 @@ jobs:
       node-version: "22"
       ignore-scripts: true
       unit-test-script: "test:unit"
+      strict-provenance: true
+      sbom-out: "reports/sbom.cdx.json"
 
   full:
     needs: [fast]
@@ -149,7 +151,19 @@ jobs:
     with:
       run-gitleaks: true
       run-trivy: true
+      lockfiles: "package-lock.json"
+      strict-provenance: true
+      sbom-out: "reports/weekly-sbom.cdx.json"
 ```
+
+### Optional Supply-Chain Provenance & CycloneDX 1.5 SBOM Inputs
+
+Both `ci-node-fast.yml` and `security-weekly.yml` (when `lockfiles` is configured) support two backward-compatible opt-in inputs without adding extra GitHub Actions or npm dependencies:
+
+| Input | Type | Default | Behavior |
+| :--- | :---: | :---: | :--- |
+| `strict-provenance` | `boolean` | `false` | When `true`, enforces fail-closed provenance on every external lockfile entry: HTTPS `registry.npmjs.org` `.tgz` `resolved` URL (no credentials, query, fragment, or traversal) plus strict canonical SRI `integrity` (`sha256` / `sha384` / `sha512`). Declared local workspaces, verified workspace links, and `inBundle` packages with a verified parent remain allowed. |
+| `sbom-out` | `string` | `""` | Optional workspace-relative path to write a deterministic **CycloneDX 1.5 JSON** SBOM when the SPDX audit passes (`0` violations). Enforces workspace confinement (rejects `..`, absolute paths, control/BiDi characters, and symlinks anywhere in the path chain), writes atomically with `0600` permissions, and appends a compact summary row (`specVersion: 1.5`, component count, and file SHA-256) to `$GITHUB_STEP_SUMMARY`. |
 
 ---
 

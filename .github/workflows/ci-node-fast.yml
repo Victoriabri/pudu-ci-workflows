@@ -75,6 +75,16 @@ on:
         required: false
         type: string
         default: ""
+      strict-provenance:
+        description: "Require valid registry.npmjs.org HTTPS resolved URL and strict SRI integrity hash for external packages (fail-closed)"
+        required: false
+        type: boolean
+        default: false
+      sbom-out:
+        description: "Optional repo-relative path to write a deterministic CycloneDX 1.5 JSON SBOM on SPDX PASS (0600 atomic, workspace-confined)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -198,15 +208,51 @@ jobs:
           ALLOW_PROD_EXTRA: ${{ inputs.allow-prod-spdx-extra }}
           ALLOW_PROD_PKG_EXCEPTIONS: ${{ inputs.allow-prod-spdx-package-exceptions }}
           ALLOW_DEV_EXTRA: ${{ inputs.allow-dev-spdx-extra }}
+          STRICT_PROVENANCE: ${{ inputs.strict-provenance }}
+          SBOM_OUT: ${{ inputs.sbom-out }}
         run: |
           set -euo pipefail
           node <<'EOF'
           const fs = require('node:fs');
           const path = require('node:path');
+          const crypto = require('node:crypto');
+
+          const TOOL_NAME = 'pudu-ci-workflows-spdx';
+          const TOOL_VERSION = '1.2.0';
+          const MAX_LOCKFILE_BYTES = 16 * 1024 * 1024;
+          const MAX_SPDX_EXPR_LEN = 512;
+          const MAX_PAREN_DEPTH = 32;
+          const SRI_LEN = { sha256: 44, sha384: 64, sha512: 88 };
+          const SRI_BYTES = { sha256: 32, sha384: 48, sha512: 64 };
+          const SRI_CDX_ALG = Object.freeze({ sha256: 'SHA-256', sha384: 'SHA-384', sha512: 'SHA-512' });
+          const SRI_TOKEN_RE = /^(sha256|sha384|sha512)-([A-Za-z0-9+/]+={0,2})$/;
+          const CONTROL_BIDI_RE = /[\x00-\x1f\x7f\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/;
+          const REL_SAFE_PATH_RE = /^[A-Za-z0-9_.][A-Za-z0-9._/-]*$/;
+          const cmpAscii = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+          function redactS1Text(input) {
+            return String(input ?? '')
+              .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+              .replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g, '')
+              .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PEM_KEY]')
+              .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, '[REDACTED_PEM_KEY]')
+              .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@]+@/g, '$1[REDACTED]@')
+              .replace(/\b(Authorization\s*:?\s*(?:Bearer|Basic)\s+)[^\s'",;]+/gi, '$1[REDACTED]')
+              .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}|bot[0-9]{6,}:[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}\b|sk-[A-Za-z0-9_-]{20,})/g, '[REDACTED_TOKEN]');
+          }
 
           const root = fs.realpathSync(process.cwd());
           const baseProd = new Set(['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', '0BSD']);
           const parseList = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
+
+          const rawStrict = String(process.env.STRICT_PROVENANCE ?? 'false').trim();
+          if (rawStrict !== '' && rawStrict !== 'true' && rawStrict !== 'false') {
+            console.error(`Invalid strict-provenance value (expected boolean): ${redactS1Text(rawStrict)}`);
+            process.exit(2);
+          }
+          const strictProvenance = rawStrict === 'true';
+
+          const rawSbomOut = process.env.SBOM_OUT ?? '';
 
           // Hard-veto regexes: cannot be bypassed via inputs. Covers GPL/AGPL/SSPL/BUSL/FSL/EUPL/CPAL/OSL,
           // BSL-1.1 (distinct from permissive Boost BSL-1.0), Elastic-2.0, PolyForm-*, CC-BY-{NC,ND,SA}, UNLICENSED, and prod LGPL/MPL.
@@ -302,36 +348,50 @@ jobs:
           // Strict SPDX 2.x boolean evaluator (uppercase OR/AND only; WITH exceptions fail closed until reviewed).
           function evaluateSpdx(expr, isDev, pkgPath, pkgName) {
             const cleaned = String(expr || '').trim();
-            if (!cleaned) return { ok: false, reason: 'missing_license' };
+            if (!cleaned) return { ok: false, reason: 'missing_license', elected: null };
+            if (cleaned.length > MAX_SPDX_EXPR_LEN) {
+              return { ok: false, reason: 'spdx_expr_too_long', elected: null };
+            }
             const tokens = tokenizeSpdx(cleaned);
             let pos = 0;
 
-            function parseOr() {
-              let left = parseAnd();
+            function parseOr(depth) {
+              if (depth > MAX_PAREN_DEPTH) throw new SpdxSyntaxError('spdx_paren_depth_exceeded');
+              let left = parseAnd(depth);
               while (pos < tokens.length && tokens[pos] === 'OR') {
                 pos += 1;
-                const right = parseAnd();
+                const right = parseAnd(depth);
                 left = left.ok ? left : right.ok ? right : left;
               }
               return left;
             }
 
-            function parseAnd() {
-              let left = parsePrimary();
+            function parseAnd(depth) {
+              let left = parsePrimary(depth);
               while (pos < tokens.length && tokens[pos] === 'AND') {
                 pos += 1;
-                const right = parsePrimary();
-                left = !left.ok ? left : !right.ok ? right : { ok: true, reason: 'ok' };
+                const right = parsePrimary(depth);
+                if (!left.ok) continue;
+                if (!right.ok) {
+                  left = right;
+                } else {
+                  const parts = [...left.elected.split(' AND '), ...right.elected.split(' AND ')];
+                  const deduped = [];
+                  for (const p of parts) {
+                    if (p && !deduped.includes(p)) deduped.push(p);
+                  }
+                  left = { ok: true, reason: 'ok', elected: deduped.join(' AND ') };
+                }
               }
               return left;
             }
 
-            function parsePrimary() {
+            function parsePrimary(depth) {
               if (pos >= tokens.length) throw new SpdxSyntaxError('invalid_spdx_syntax');
               const tok = tokens[pos];
               if (tok === '(') {
                 pos += 1;
-                const inner = parseOr();
+                const inner = parseOr(depth + 1);
                 if (pos >= tokens.length || tokens[pos] !== ')') {
                   throw new SpdxSyntaxError('unbalanced_spdx_parens');
                 }
@@ -342,32 +402,102 @@ jobs:
                 throw new SpdxSyntaxError(`unexpected_spdx_token:${tok}`);
               }
               pos += 1;
-              if (isHardVeto(tok, isDev)) return { ok: false, reason: `hard_veto:${tok}` };
-              if (!isAllowedToken(tok, isDev, pkgPath, pkgName)) return { ok: false, reason: `not_allowlisted:${tok}` };
-              return { ok: true, reason: 'ok' };
+              if (isHardVeto(tok, isDev)) return { ok: false, reason: `hard_veto:${tok}`, elected: null };
+              if (!isAllowedToken(tok, isDev, pkgPath, pkgName)) return { ok: false, reason: `not_allowlisted:${tok}`, elected: null };
+              return { ok: true, reason: 'ok', elected: tok };
             }
 
             try {
-              const result = parseOr();
+              const result = parseOr(0);
               if (pos !== tokens.length) {
-                return { ok: false, reason: 'trailing_spdx_tokens' };
+                return { ok: false, reason: 'trailing_spdx_tokens', elected: null };
               }
               return result;
             } catch (err) {
               if (err instanceof SpdxSyntaxError) {
-                return { ok: false, reason: err.message };
+                return { ok: false, reason: err.message, elected: null };
               }
               throw err;
             }
           }
 
+          function isValidResolvedUrl(raw) {
+            if (typeof raw !== 'string' || !raw || raw.length > 2048 || raw.includes('\0')) return false;
+            let u;
+            try { u = new URL(raw); } catch { return false; }
+            return (
+              u.protocol === 'https:' && u.hostname === 'registry.npmjs.org' && u.port === '' &&
+              u.username === '' && u.password === '' && u.search === '' && u.hash === '' &&
+              u.pathname.startsWith('/') && u.pathname.length > 5 && u.pathname.endsWith('.tgz') &&
+              !u.pathname.includes('..') && !u.pathname.includes('\\')
+            );
+          }
+
+          function isValidSri(raw) {
+            if (typeof raw !== 'string') return false;
+            const trimmed = raw.trim();
+            if (!trimmed || trimmed.length > 512) return false;
+            for (const part of trimmed.split(/\s+/)) {
+              const m = SRI_TOKEN_RE.exec(part);
+              if (!m || m[2].length !== SRI_LEN[m[1]]) return false;
+              const decoded = Buffer.from(m[2], 'base64');
+              if (decoded.length !== SRI_BYTES[m[1]] || decoded.toString('base64') !== m[2]) return false;
+            }
+            return true;
+          }
+
+          function parseValidSriHashes(raw) {
+            if (!isValidSri(raw)) return [];
+            const hashes = [];
+            for (const part of raw.trim().split(/\s+/)) {
+              const m = SRI_TOKEN_RE.exec(part);
+              const alg = SRI_CDX_ALG[m[1]];
+              const hex = Buffer.from(m[2], 'base64').toString('hex');
+              hashes.push(`${alg}|${hex}`);
+            }
+            return hashes;
+          }
+
+          function findVerifiedBundleParent(lockPackages, pkgPath) {
+            let cur = pkgPath;
+            while (true) {
+              const idx = cur.lastIndexOf('/node_modules/');
+              if (idx <= 0) return null;
+              const parentPath = cur.slice(0, idx);
+              const parentMeta = lockPackages[parentPath];
+              if (!parentMeta || typeof parentMeta !== 'object' || Array.isArray(parentMeta)) return null;
+              if (parentMeta.inBundle === true) { cur = parentPath; continue; }
+              return isValidResolvedUrl(parentMeta.resolved) && isValidSri(parentMeta.integrity) ? parentPath : null;
+            }
+          }
+
+          function extractPkgName(pkgPath, pkgName) {
+            if (pkgName) return pkgName;
+            const idx = pkgPath.lastIndexOf('node_modules/');
+            return idx >= 0 ? pkgPath.slice(idx + 13) : pkgPath;
+          }
+
+          function mergeElectedLicenses(existingLic, newLic) {
+            if (!existingLic) return newLic;
+            if (!newLic || existingLic === newLic) return existingLic;
+            const set = new Set([
+              ...existingLic.split(' AND ').map((s) => s.trim()).filter(Boolean),
+              ...newLic.split(' AND ').map((s) => s.trim()).filter(Boolean),
+            ]);
+            return [...set].sort(cmpAscii).join(' AND ');
+          }
+
           function readRegularLockfileNoFollow(rel) {
-            if (rel.startsWith('/') || rel.startsWith('-') || rel.includes('..') || !/^[A-Za-z0-9_.][A-Za-z0-9._/-]*$/.test(rel)) {
+            if (CONTROL_BIDI_RE.test(rel) || rel.startsWith('/') || rel.startsWith('-') || rel.includes('..') || rel.includes('\\') || !REL_SAFE_PATH_RE.test(rel)) {
               throw new Error(`Unsafe repo-relative lockfile path: ${rel}`);
+            }
+            const segs = rel.split('/');
+            if (segs.some((s) => s === '' || s === '.' || s === '..')) {
+              throw new Error(`Unsafe lockfile path segment: ${rel}`);
             }
             const full = path.resolve(root, rel);
             const relNorm = path.relative(root, full);
-            if (relNorm === '..' || relNorm.startsWith('..' + path.sep) || path.isAbsolute(relNorm)) {
+            if (!relNorm || relNorm === '..' || relNorm.startsWith('..' + path.sep) || path.isAbsolute(relNorm)) {
               throw new Error(`Lockfile escapes workspace: ${rel}`);
             }
             let cur = root;
@@ -378,15 +508,309 @@ jobs:
                 throw new Error(`Symlink lockfile blocked (S6 fail-closed): ${cur}`);
               }
             }
-            const fd = fs.openSync(full, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+            const fd = fs.openSync(full, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
             try {
-              if (!fs.fstatSync(fd).isFile()) {
+              const fstat = fs.fstatSync(fd);
+              if (!fstat.isFile()) {
                 throw new Error(`Lockfile is not a regular file: ${rel}`);
+              }
+              if (fstat.size > MAX_LOCKFILE_BYTES) {
+                throw new Error(`Lockfile exceeds ${MAX_LOCKFILE_BYTES} bytes cap: ${rel}`);
               }
               return fs.readFileSync(fd, 'utf8');
             } finally {
               fs.closeSync(fd);
             }
+          }
+
+          function resolveSafeWorkspaceSbomOut(rawOut) {
+            if (typeof rawOut !== 'string' || rawOut.length === 0) return null;
+            if (CONTROL_BIDI_RE.test(rawOut)) {
+              throw new Error('Unsafe control or BiDi character blocked (S6) in sbom-out');
+            }
+            if (
+              rawOut.trim() !== rawOut ||
+              rawOut.startsWith('/') ||
+              rawOut.startsWith('-') ||
+              rawOut.endsWith('/') ||
+              rawOut.includes('\\') ||
+              rawOut.includes('..') ||
+              path.isAbsolute(rawOut) ||
+              !REL_SAFE_PATH_RE.test(rawOut)
+            ) {
+              throw new Error(`Unsafe workspace-relative sbom-out path (S6): ${rawOut}`);
+            }
+            const segs = rawOut.split('/');
+            if (segs.some((s) => s === '' || s === '.' || s === '..')) {
+              throw new Error(`Unsafe path segment blocked (S6) in sbom-out: ${rawOut}`);
+            }
+            const resolvedOut = path.resolve(root, rawOut);
+            const relNorm = path.relative(root, resolvedOut);
+            if (!relNorm || relNorm === '..' || relNorm.startsWith('..' + path.sep) || path.isAbsolute(relNorm)) {
+              throw new Error(`sbom-out escapes workspace boundary (S6): ${rawOut}`);
+            }
+            const relParts = relNorm.split(path.sep).filter(Boolean);
+            const parentRelParts = relParts.slice(0, -1);
+            const parentDir = path.dirname(resolvedOut);
+
+            let cur = root;
+            let parentExists = true;
+            for (const part of parentRelParts) {
+              cur = path.join(cur, part);
+              try {
+                const st = fs.lstatSync(cur);
+                if (st.isSymbolicLink() || !st.isDirectory()) {
+                  throw new Error(`Symlink or non-directory blocked in sbom-out chain (S6): ${cur}`);
+                }
+              } catch (err) {
+                if (err && err.code === 'ENOENT') {
+                  parentExists = false;
+                  break;
+                }
+                throw err;
+              }
+            }
+
+            if (parentExists) {
+              const realParent = fs.realpathSync(parentDir);
+              if (realParent !== parentDir || (realParent !== root && !realParent.startsWith(root + path.sep))) {
+                throw new Error(`sbom-out parent escapes workspace realpath (S6): ${parentDir}`);
+              }
+              try {
+                const dstStat = fs.lstatSync(resolvedOut);
+                if (dstStat.isSymbolicLink() || !dstStat.isFile()) {
+                  throw new Error(`sbom-out destination must be a regular file or non-existent (S6): ${resolvedOut}`);
+                }
+              } catch (err) {
+                if (!err || err.code !== 'ENOENT') throw err;
+              }
+            }
+
+            return { rawOut, resolvedOut, parentDir, parentRelParts };
+          }
+
+          function writeSbomAtomic0600(target, content) {
+            let cur = root;
+            for (const part of target.parentRelParts) {
+              cur = path.join(cur, part);
+              try {
+                const st = fs.lstatSync(cur);
+                if (st.isSymbolicLink() || !st.isDirectory()) {
+                  throw new Error(`Symlink or non-directory blocked in sbom-out chain (S6): ${cur}`);
+                }
+              } catch (err) {
+                if (err && err.code === 'ENOENT') {
+                  fs.mkdirSync(cur, { mode: 0o700 });
+                  const stAfter = fs.lstatSync(cur);
+                  if (stAfter.isSymbolicLink() || !stAfter.isDirectory()) {
+                    throw new Error(`Created sbom-out directory failed lstat verification (S6): ${cur}`);
+                  }
+                } else {
+                  throw err;
+                }
+              }
+            }
+
+            const realParent = fs.realpathSync(target.parentDir);
+            if (realParent !== target.parentDir || (realParent !== root && !realParent.startsWith(root + path.sep))) {
+              throw new Error(`sbom-out parent escapes workspace realpath (S6): ${target.parentDir}`);
+            }
+
+            const buf = Buffer.from(content, 'utf8');
+            const tmpName = `.pudu-sbom-${crypto.randomBytes(12).toString('hex')}.tmp`;
+            const tmpPath = path.join(realParent, tmpName);
+            const openFlags =
+              fs.constants.O_WRONLY |
+              fs.constants.O_CREAT |
+              fs.constants.O_EXCL |
+              (fs.constants.O_NOFOLLOW || 0);
+
+            let fd = null;
+            try {
+              fd = fs.openSync(tmpPath, openFlags, 0o600);
+              if (!fs.fstatSync(fd).isFile()) {
+                throw new Error(`Temp SBOM fd is not a regular file (S6): ${tmpPath}`);
+              }
+              fs.fchmodSync(fd, 0o600);
+              let offset = 0;
+              while (offset < buf.length) {
+                const n = fs.writeSync(fd, buf, offset, buf.length - offset);
+                if (n <= 0) throw new Error('Short write while emitting SBOM');
+                offset += n;
+              }
+              fs.fsyncSync(fd);
+              fs.closeSync(fd);
+              fd = null;
+
+              // Re-verify parent & destination right before atomic rename (TOCTOU hardening S6)
+              if (fs.realpathSync(target.parentDir) !== realParent) {
+                throw new Error(`sbom-out parent changed before rename (S6): ${target.parentDir}`);
+              }
+              try {
+                const dstStat = fs.lstatSync(target.resolvedOut);
+                if (dstStat.isSymbolicLink() || !dstStat.isFile()) {
+                  throw new Error(`sbom-out destination became symlink/non-regular (S6): ${target.resolvedOut}`);
+                }
+              } catch (err) {
+                if (!err || err.code !== 'ENOENT') throw err;
+              }
+
+              fs.renameSync(tmpPath, target.resolvedOut);
+              return crypto.createHash('sha256').update(buf).digest('hex');
+            } catch (err) {
+              if (fd !== null) {
+                try { fs.closeSync(fd); } catch {}
+              }
+              try { fs.unlinkSync(tmpPath); } catch {}
+              throw err;
+            }
+          }
+
+          function appendSbomStepSummary(componentsCount, sha256Hex) {
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY || '';
+            if (!summaryPath) return;
+            if (CONTROL_BIDI_RE.test(summaryPath)) {
+              throw new Error('Unsafe control or BiDi character in GITHUB_STEP_SUMMARY (S6)');
+            }
+            try {
+              const st = fs.lstatSync(summaryPath);
+              if (st.isSymbolicLink() || !st.isFile()) {
+                throw new Error('GITHUB_STEP_SUMMARY must be a regular file (symlink/non-regular blocked, S6)');
+              }
+            } catch (err) {
+              if (!err || err.code !== 'ENOENT') throw err;
+            }
+            const md = [
+              '### SBOM Summary (`CycloneDX`)',
+              '',
+              '| Artifact | Spec | Components | SHA-256 |',
+              '| :--- | :---: | :---: | :--- |',
+              `| **SBOM** | \`specVersion: 1.5\` | \`${componentsCount}\` | \`${sha256Hex}\` |`,
+              '',
+              '',
+            ].join('\n');
+            const flags =
+              fs.constants.O_WRONLY |
+              fs.constants.O_CREAT |
+              fs.constants.O_APPEND |
+              (fs.constants.O_NOFOLLOW || 0);
+            const fd = fs.openSync(summaryPath, flags, 0o600);
+            try {
+              if (!fs.fstatSync(fd).isFile()) {
+                throw new Error('GITHUB_STEP_SUMMARY fd is not a regular file (S6)');
+              }
+              fs.writeSync(fd, md, null, 'utf8');
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+
+          function buildCycloneDx15({ rootName, rootVersion, items }) {
+            const safeRootName = redactS1Text(rootName || '').trim() || 'unknown-application';
+            const safeRootVer = redactS1Text(rootVersion || '').trim();
+            const rootBomRef = `root:${encodeURIComponent(safeRootName)}${safeRootVer ? `@${encodeURIComponent(safeRootVer)}` : ''}`;
+            const rootComponent = {
+              'bom-ref': rootBomRef,
+              type: 'application',
+              name: safeRootName,
+              ...(safeRootVer ? { version: safeRootVer } : {}),
+            };
+
+            const sortedItems = [...items].sort(
+              (a, b) => cmpAscii(a.name, b.name) || cmpAscii(a.version, b.version)
+            );
+            const usedBomRefs = new Set([rootBomRef]);
+            const components = [];
+
+            for (const item of sortedItems) {
+              if (typeof item.elected_license !== 'string' || item.elected_license.trim() === '') {
+                throw new Error(`Fail-closed SBOM guard: missing elected_license for ${item.name}@${item.version}`);
+              }
+
+              const isNpmPkg = !item.isLocalWorkspace;
+              const scopedMatch = isNpmPkg ? /^(@[^/]+)\/([^/]+)$/.exec(item.name) : null;
+              const group = scopedMatch ? scopedMatch[1] : null;
+              const compName = scopedMatch ? scopedMatch[2] : item.name;
+
+              let purl = null;
+              if (isNpmPkg) {
+                const verSuffix = item.version ? `@${encodeURIComponent(item.version)}` : '';
+                if (scopedMatch) {
+                  const scopeLower = scopedMatch[1].slice(1).toLowerCase();
+                  const pkgLower = scopedMatch[2].toLowerCase();
+                  purl = `pkg:npm/%40${encodeURIComponent(scopeLower)}/${encodeURIComponent(pkgLower)}${verSuffix}`;
+                } else {
+                  purl = `pkg:npm/${encodeURIComponent(item.name.toLowerCase())}${verSuffix}`;
+                }
+              }
+
+              const baseBomRef =
+                purl ||
+                `workspace:${encodeURIComponent(item.name)}${item.version ? `@${encodeURIComponent(item.version)}` : ''}`;
+              let bomRef = baseBomRef;
+              let suffix = 2;
+              while (usedBomRefs.has(bomRef)) {
+                bomRef = `${baseBomRef}#${suffix}`;
+                suffix += 1;
+              }
+              usedBomRefs.add(bomRef);
+
+              const isSingleCanonicalSpdx =
+                SPDX_ID_RE.test(item.elected_license) && !/^LicenseRef-/i.test(item.elected_license);
+              const licenses = isSingleCanonicalSpdx
+                ? [{ license: { id: item.elected_license } }]
+                : [{ expression: item.elected_license }];
+
+              const hashes = [...item.hashesSet]
+                .sort(cmpAscii)
+                .map((entry) => {
+                  const sep = entry.indexOf('|');
+                  return { alg: entry.slice(0, sep), content: entry.slice(sep + 1) };
+                });
+
+              const scope = item.env === 'prod' && !item.optional ? 'required' : 'optional';
+              const properties =
+                item.env === 'dev'
+                  ? [
+                      { name: 'cdx:npm:package:development', value: 'true' },
+                      { name: 'pudu:env', value: 'dev' },
+                    ]
+                  : [{ name: 'pudu:env', value: 'prod' }];
+
+              components.push({
+                'bom-ref': bomRef,
+                type: 'library',
+                ...(group ? { group } : {}),
+                name: compName,
+                ...(item.version ? { version: item.version } : {}),
+                scope,
+                ...(purl ? { purl } : {}),
+                licenses,
+                ...(hashes.length > 0 ? { hashes } : {}),
+                properties,
+              });
+            }
+
+            return {
+              $schema: 'http://cyclonedx.org/schema/bom-1.5.schema.json',
+              bomFormat: 'CycloneDX',
+              specVersion: '1.5',
+              version: 1,
+              metadata: {
+                tools: {
+                  components: [
+                    {
+                      type: 'application',
+                      name: TOOL_NAME,
+                      version: TOOL_VERSION,
+                      licenses: [{ license: { id: 'MIT' } }],
+                    },
+                  ],
+                },
+                component: rootComponent,
+              },
+              components,
+            };
           }
 
           function buildWorkspaceMatchers(lock) {
@@ -401,7 +825,7 @@ jobs:
                 : [];
             return rawWs
               .map((w) => String(w || '').trim().replace(/^\.\//, '').replace(/\/+$/, ''))
-              .filter(Boolean)
+              .filter((w) => w.length > 0 && w.length <= 200 && (w.match(/\*/g) || []).length <= 4)
               .map((pat) => {
                 const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]+');
                 return new RegExp(`^${escaped}$`);
@@ -427,13 +851,23 @@ jobs:
             return exprs;
           }
 
-          const lockfiles = parseList(process.env.LOCKFILES);
+          let sbomTarget = null;
+          try {
+            sbomTarget = resolveSafeWorkspaceSbomOut(rawSbomOut);
+          } catch (err) {
+            console.error(`Invalid sbom-out: ${redactS1Text(err.message)}`);
+            process.exit(2);
+          }
+
+          const lockfiles = [...new Set(parseList(process.env.LOCKFILES))];
           if (lockfiles.length === 0) {
             console.error('No lockfiles configured.');
             process.exit(2);
           }
 
           const failures = [];
+          const inventoryMap = new Map();
+          const rootMetaByLockfile = new Map();
           let checked = 0;
 
           for (const rel of lockfiles) {
@@ -441,7 +875,7 @@ jobs:
             try {
               lock = JSON.parse(readRegularLockfileNoFollow(rel));
             } catch (err) {
-              console.error(`Failed to read lockfile ${rel}: ${err.message}`);
+              console.error(`Failed to read lockfile ${rel}: ${redactS1Text(err.message)}`);
               process.exit(2);
             }
             if (
@@ -449,17 +883,34 @@ jobs:
               typeof lock !== 'object' ||
               typeof lock.lockfileVersion !== 'number' ||
               !Number.isInteger(lock.lockfileVersion) ||
-              lock.lockfileVersion < 2 ||
+              (lock.lockfileVersion !== 2 && lock.lockfileVersion !== 3) ||
               !lock.packages ||
               typeof lock.packages !== 'object' ||
               Array.isArray(lock.packages)
             ) {
-              console.error(`Unsupported or invalid lockfile (requires integer lockfileVersion >= 2 with packages map): ${rel}`);
+              console.error(`Unsupported or invalid lockfile (requires integer lockfileVersion 2 or 3 with packages map): ${rel}`);
               process.exit(2);
             }
 
             const wsMatchers = buildWorkspaceMatchers(lock);
             const isDeclaredWorkspace = (p) => wsMatchers.some((re) => re.test(p));
+            const rootEntry =
+              lock.packages[''] && typeof lock.packages[''] === 'object' && !Array.isArray(lock.packages[''])
+                ? lock.packages['']
+                : {};
+            const rootLockName =
+              typeof rootEntry.name === 'string' && rootEntry.name.trim()
+                ? rootEntry.name.trim()
+                : typeof lock.name === 'string' && lock.name.trim()
+                  ? lock.name.trim()
+                  : '';
+            const rootLockVersion =
+              typeof rootEntry.version === 'string' && rootEntry.version.trim()
+                ? rootEntry.version.trim()
+                : typeof lock.version === 'string' && lock.version.trim()
+                  ? lock.version.trim()
+                  : '';
+            rootMetaByLockfile.set(rel, { name: rootLockName, version: rootLockVersion });
 
             for (const [pkgPath, meta] of Object.entries(lock.packages)) {
               if (!pkgPath) continue;
@@ -475,10 +926,10 @@ jobs:
                   continue;
                 }
               }
+              const isLocalWorkspace = !pkgPath.includes('node_modules/') && isDeclaredWorkspace(pkgPath);
               if (
-                !pkgPath.includes('node_modules/') &&
+                isLocalWorkspace &&
                 !meta.resolved &&
-                isDeclaredWorkspace(pkgPath) &&
                 !Object.prototype.hasOwnProperty.call(meta, 'license') &&
                 !Object.prototype.hasOwnProperty.call(meta, 'licenses')
               ) {
@@ -487,19 +938,87 @@ jobs:
 
               checked += 1;
               const isDev = Boolean(meta.dev || meta.devOptional);
+              const env = isDev ? 'dev' : 'prod';
               const pkgName = typeof meta.name === 'string' ? meta.name.trim() : '';
               const exprs = extractLicenseExpressions(meta);
+              const licenseLabel = exprs.length > 0 ? exprs.join(' | ') : 'MISSING';
 
-              if (exprs.length === 0) {
-                failures.push({ lockfile: rel, package: pkgPath, env: isDev ? 'dev' : 'prod', license: 'MISSING', reason: 'missing_license' });
-                continue;
+              const hasResolved = Object.prototype.hasOwnProperty.call(meta, 'resolved') && meta.resolved !== undefined;
+              const hasIntegrity = Object.prototype.hasOwnProperty.call(meta, 'integrity') && meta.integrity !== undefined;
+
+              if (strictProvenance) {
+                if (hasResolved && !isValidResolvedUrl(meta.resolved)) {
+                  failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'invalid_resolved_url' });
+                }
+                if (hasIntegrity && !isValidSri(meta.integrity)) {
+                  failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'invalid_integrity_sri' });
+                }
+                const verifiedBundle =
+                  meta.inBundle === true && findVerifiedBundleParent(lock.packages, pkgPath) !== null;
+                if (!isLocalWorkspace && !verifiedBundle) {
+                  if (meta.inBundle === true && (!hasResolved || !hasIntegrity)) {
+                    failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'unverified_in_bundle_parent' });
+                  } else {
+                    if (!hasResolved) {
+                      failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'missing_resolved_url' });
+                    }
+                    if (!hasIntegrity) {
+                      failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'missing_integrity_sri' });
+                    }
+                  }
+                }
               }
 
-              for (const expr of exprs) {
-                const verdict = evaluateSpdx(expr, isDev, pkgPath, pkgName);
-                if (!verdict.ok) {
-                  failures.push({ lockfile: rel, package: pkgPath, env: isDev ? 'dev' : 'prod', license: expr, reason: verdict.reason });
-                  break;
+              let electedLicense = null;
+              if (exprs.length === 0) {
+                failures.push({ lockfile: rel, package: pkgPath, env, license: 'MISSING', reason: 'missing_license' });
+              } else {
+                const electedParts = [];
+                let allOk = true;
+                for (const expr of exprs) {
+                  const verdict = evaluateSpdx(expr, isDev, pkgPath, pkgName);
+                  if (!verdict.ok) {
+                    allOk = false;
+                    failures.push({ lockfile: rel, package: pkgPath, env, license: expr, reason: verdict.reason });
+                    break;
+                  }
+                  if (verdict.elected && !electedParts.includes(verdict.elected)) {
+                    electedParts.push(verdict.elected);
+                  }
+                }
+                if (allOk && electedParts.length > 0) {
+                  electedLicense = electedParts.join(' AND ');
+                }
+              }
+
+              if (sbomTarget) {
+                const invName = extractPkgName(pkgPath, pkgName);
+                const invVersion = typeof meta.version === 'string' ? meta.version.trim() : '';
+                const isOptional = Boolean(meta.optional || meta.devOptional);
+                const parsedHashes = hasIntegrity ? parseValidSriHashes(meta.integrity) : [];
+                const invKey = `${invName}@${invVersion}`;
+                const existing = inventoryMap.get(invKey);
+                if (!existing) {
+                  inventoryMap.set(invKey, {
+                    name: invName,
+                    version: invVersion,
+                    env,
+                    optional: isOptional,
+                    isLocalWorkspace,
+                    elected_license: electedLicense,
+                    hashesSet: new Set(parsedHashes),
+                  });
+                } else {
+                  for (const h of parsedHashes) existing.hashesSet.add(h);
+                  existing.isLocalWorkspace = existing.isLocalWorkspace && isLocalWorkspace;
+                  if (env === 'prod' && existing.env !== 'prod') {
+                    existing.env = 'prod';
+                    existing.optional = isOptional;
+                    existing.elected_license = electedLicense;
+                  } else if (env === existing.env) {
+                    existing.optional = existing.optional && isOptional;
+                    existing.elected_license = mergeElectedLicenses(existing.elected_license, electedLicense);
+                  }
                 }
               }
             }
@@ -510,7 +1029,56 @@ jobs:
             process.exit(2);
           }
 
-          console.log(JSON.stringify({ spdx_checked_packages: checked, failures_count: failures.length }, null, 2));
+          let sbomSummary = null;
+          if (sbomTarget && failures.length === 0) {
+            try {
+              let rootName = '';
+              let rootVersion = '';
+              if (lockfiles.length === 1) {
+                const meta = rootMetaByLockfile.get(lockfiles[0]);
+                rootName = meta?.name || path.basename(root);
+                rootVersion = meta?.version || '';
+              } else {
+                const primary = rootMetaByLockfile.get('package-lock.json');
+                if (primary && primary.name) {
+                  rootName = primary.name;
+                  rootVersion = primary.version || '';
+                } else {
+                  rootName = path.basename(root);
+                }
+              }
+              const cdxDoc = buildCycloneDx15({
+                rootName,
+                rootVersion,
+                items: [...inventoryMap.values()],
+              });
+              const serialized = `${JSON.stringify(cdxDoc, null, 2)}\n`;
+              const sha256 = writeSbomAtomic0600(sbomTarget, serialized);
+              appendSbomStepSummary(cdxDoc.components.length, sha256);
+              sbomSummary = {
+                format: 'CycloneDX',
+                specVersion: '1.5',
+                components_count: cdxDoc.components.length,
+                sha256,
+              };
+            } catch (err) {
+              console.error(`Failed to write CycloneDX SBOM: ${redactS1Text(err.message)}`);
+              process.exit(2);
+            }
+          }
+
+          console.log(
+            JSON.stringify(
+              {
+                spdx_checked_packages: checked,
+                failures_count: failures.length,
+                strict_provenance: strictProvenance,
+                ...(sbomSummary ? { sbom: sbomSummary } : {}),
+              },
+              null,
+              2
+            )
+          );
           if (failures.length > 0) {
             console.error('SPDX Policy Violations:', JSON.stringify(failures.slice(0, 30), null, 2));
             process.exit(1);

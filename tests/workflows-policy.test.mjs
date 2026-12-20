@@ -3,6 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -486,6 +487,7 @@ test("ci-governance-generic.yml and ci-node-fast.yml wire step_summary safely (u
     "inputs.node-version",
     "inputs.lockfiles",
     "inputs.node-test-files",
+    "inputs.sbom-out",
   ];
 
   for (const spec of targets) {
@@ -962,5 +964,356 @@ test("ci-node-fast.yml and security-weekly.yml enforce identical SPDX HARD_VETO_
 
   for (const id of ["LGPL-2.1-only", "LGPL-3.0-or-later", "MPL-2.0"]) {
     assert.equal(fastProd.re.test(id), true, `Expected HARD_VETO_PROD_RE to block ${id}`);
+  }
+});
+
+test("ci-node-fast.yml and security-weekly.yml expose strict-provenance & sbom-out with identical spdx_gate implementation", () => {
+  const fastText = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8");
+  const weeklyText = fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8");
+
+  for (const [label, text] of [
+    ["ci-node-fast.yml", fastText],
+    ["security-weekly.yml", weeklyText],
+  ]) {
+    assert.match(
+      text,
+      /^\s+strict-provenance:\n(?:.*\n){1,4}\s+type:\s*boolean\n\s+default:\s*false/m,
+      `${label} must declare optional boolean input strict-provenance defaulting to false`
+    );
+    assert.match(
+      text,
+      /^\s+sbom-out:\n(?:.*\n){1,4}\s+type:\s*string\n\s+default:\s*""/m,
+      `${label} must declare optional string input sbom-out defaulting to ""`
+    );
+    assert.ok(!text.includes("actions/upload-artifact"), `${label} must not add actions/upload-artifact`);
+  }
+
+  const fastSpdx = extractWorkflowSteps(fastText).find((s) => s.id === "spdx_gate");
+  const weeklySpdx = extractWorkflowSteps(weeklyText).find((s) => s.id === "spdx_gate");
+  assert.ok(fastSpdx && fastSpdx.run, "ci-node-fast.yml missing spdx_gate run block");
+  assert.ok(weeklySpdx && weeklySpdx.run, "security-weekly.yml missing spdx_gate run block");
+
+  for (const [label, step] of [
+    ["ci-node-fast.yml", fastSpdx],
+    ["security-weekly.yml", weeklySpdx],
+  ]) {
+    assert.equal(step.env.STRICT_PROVENANCE, "${{ inputs.strict-provenance }}", `${label} missing STRICT_PROVENANCE env`);
+    assert.equal(step.env.SBOM_OUT, "${{ inputs.sbom-out }}", `${label} missing SBOM_OUT env`);
+  }
+
+  assert.equal(
+    fastSpdx.run,
+    weeklySpdx.run,
+    "ci-node-fast.yml and security-weekly.yml spdx_gate scripts must maintain exact parity"
+  );
+});
+
+test("spdx_gate executes offline: strict-provenance (PASS/FAIL), CycloneDX 1.5 sbom-out (0600, determinism, summary), and S6 confinement", () => {
+  const fastSpdxRun = extractWorkflowSteps(
+    fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8")
+  ).find((s) => s.id === "spdx_gate").run;
+  const weeklySpdxRun = extractWorkflowSteps(
+    fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8")
+  ).find((s) => s.id === "spdx_gate").run;
+
+  const sri512 = (seed) => `sha512-${crypto.createHash("sha512").update(seed).digest("base64")}`;
+  const sri256 = (seed) => `sha256-${crypto.createHash("sha256").update(seed).digest("base64")}`;
+  const sri384 = (seed) => `sha384-${crypto.createHash("sha384").update(seed).digest("base64")}`;
+
+  const validLockfile = {
+    name: "example-app",
+    version: "1.0.0",
+    lockfileVersion: 3,
+    packages: {
+      "": {
+        name: "example-app",
+        version: "1.0.0",
+        workspaces: ["packages/*"],
+      },
+      "packages/local-lib": {
+        name: "@acme/local-lib",
+        version: "0.1.0",
+        license: "MIT",
+      },
+      "packages/unlicensed-local": {
+        version: "0.1.0",
+      },
+      "node_modules/@acme/local-lib": {
+        resolved: "packages/local-lib",
+        link: true,
+      },
+      "node_modules/alpha": {
+        version: "1.2.3",
+        license: "MIT",
+        resolved: "https://registry.npmjs.org/alpha/-/alpha-1.2.3.tgz",
+        integrity: sri512("alpha@1.2.3"),
+      },
+      "node_modules/@scope/beta": {
+        version: "2.0.0",
+        license: "(MIT OR GPL-3.0-only)",
+        resolved: "https://registry.npmjs.org/@scope/beta/-/beta-2.0.0.tgz",
+        integrity: `${sri256("beta@2.0.0")} ${sri384("beta@2.0.0")}`,
+      },
+      "node_modules/@scope/beta/node_modules/bundled-helper": {
+        version: "0.5.0",
+        license: "ISC",
+        inBundle: true,
+      },
+      "node_modules/dev-tool": {
+        version: "3.1.0",
+        dev: true,
+        license: "Apache-2.0",
+        resolved: "https://registry.npmjs.org/dev-tool/-/dev-tool-3.1.0.tgz",
+        integrity: sri512("dev-tool@3.1.0"),
+      },
+    },
+  };
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-spdx-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-spdx-out-"));
+  try {
+    const writeLock = (name, obj) => {
+      fs.writeFileSync(path.join(tmp, name), JSON.stringify(obj, null, 2));
+    };
+    const runSpdx = (script, overrides = {}) =>
+      runBashScript(script, {
+        cwd: tmp,
+        env: {
+          LOCKFILES: "package-lock.json",
+          ALLOW_PROD_EXTRA: "",
+          ALLOW_PROD_PKG_EXCEPTIONS: "",
+          ALLOW_DEV_EXTRA: "",
+          STRICT_PROVENANCE: "false",
+          SBOM_OUT: "",
+          ...overrides,
+        },
+      });
+
+    writeLock("package-lock.json", validLockfile);
+
+    // 1. strict-provenance: true PASS + CycloneDX 1.5 SBOM + 0600 + determinism + $GITHUB_STEP_SUMMARY (both workflows)
+    const sumFast = path.join(tmp, "summary-fast.md");
+    fs.writeFileSync(sumFast, "<!-- prior -->\n");
+    const rFast = runSpdx(fastSpdxRun, {
+      STRICT_PROVENANCE: "true",
+      SBOM_OUT: "reports/sbom-fast.cdx.json",
+      GITHUB_STEP_SUMMARY: sumFast,
+    });
+    assert.equal(rFast.status, 0, rFast.stderr);
+    const fastOut = JSON.parse(rFast.stdout);
+    assert.equal(fastOut.failures_count, 0);
+    assert.equal(fastOut.strict_provenance, true);
+    assert.equal(fastOut.sbom.specVersion, "1.5");
+    assert.equal(fastOut.sbom.components_count, 5);
+    assert.match(fastOut.sbom.sha256, /^[0-9a-f]{64}$/);
+
+    const sbomFastPath = path.join(tmp, "reports", "sbom-fast.cdx.json");
+    const sbomFastStat = fs.lstatSync(sbomFastPath);
+    assert.equal(sbomFastStat.isFile(), true);
+    assert.equal(sbomFastStat.mode & 0o777, 0o600, "SBOM file must have 0600 permissions");
+
+    const sbomRaw1 = fs.readFileSync(sbomFastPath, "utf8");
+    const actualSha = crypto.createHash("sha256").update(sbomRaw1, "utf8").digest("hex");
+    assert.equal(actualSha, fastOut.sbom.sha256);
+
+    const cdx = JSON.parse(sbomRaw1);
+    assert.equal(cdx.$schema, "http://cyclonedx.org/schema/bom-1.5.schema.json");
+    assert.equal(cdx.bomFormat, "CycloneDX");
+    assert.equal(cdx.specVersion, "1.5");
+    assert.equal(cdx.version, 1);
+    assert.equal(cdx.metadata.component.name, "example-app");
+    assert.equal(cdx.metadata.component.version, "1.0.0");
+    assert.equal(cdx.components.length, 5);
+    const betaComp = cdx.components.find((c) => c.group === "@scope" && c.name === "beta");
+    assert.ok(betaComp, "Expected scoped @scope/beta component");
+    assert.equal(betaComp.purl, "pkg:npm/%40scope/beta@2.0.0");
+    assert.deepEqual(betaComp.licenses, [{ license: { id: "MIT" } }]);
+    assert.equal(betaComp.hashes.length, 2);
+    const localComp = cdx.components.find((c) => c.name === "@acme/local-lib");
+    assert.ok(localComp, "Expected local workspace component");
+    assert.equal(localComp.purl, undefined);
+
+    const summaryMd = fs.readFileSync(sumFast, "utf8");
+    assert.ok(summaryMd.startsWith("<!-- prior -->\n"), "Must append to GITHUB_STEP_SUMMARY without truncating");
+    assert.ok(summaryMd.includes("specVersion: 1.5"));
+    assert.ok(summaryMd.includes("`5`"));
+    assert.ok(summaryMd.includes(`\`${actualSha}\``));
+
+    // Run security-weekly spdx_gate on same lockfile -> byte-identical deterministic SBOM
+    const sumWeekly = path.join(tmp, "summary-weekly.md");
+    const rWeekly = runSpdx(weeklySpdxRun, {
+      STRICT_PROVENANCE: "true",
+      SBOM_OUT: "reports/sbom-weekly.cdx.json",
+      GITHUB_STEP_SUMMARY: sumWeekly,
+    });
+    assert.equal(rWeekly.status, 0, rWeekly.stderr);
+    const sbomRaw2 = fs.readFileSync(path.join(tmp, "reports", "sbom-weekly.cdx.json"), "utf8");
+    assert.equal(sbomRaw2, sbomRaw1, "CycloneDX 1.5 SBOM must be deterministic across runs and workflows");
+    assert.ok(fs.readFileSync(sumWeekly, "utf8").includes(`\`${actualSha}\``));
+
+    // 2. Retrocompatibility: strict-provenance: false allows lockfile without resolved/integrity
+    const legacyLock = {
+      name: "legacy-app",
+      version: "1.0.0",
+      lockfileVersion: 3,
+      packages: {
+        "": { name: "legacy-app", version: "1.0.0" },
+        "node_modules/minimal": { version: "1.0.0", license: "MIT" },
+      },
+    };
+    writeLock("legacy-lock.json", legacyLock);
+    const rLegacy = runSpdx(fastSpdxRun, {
+      LOCKFILES: "legacy-lock.json",
+      STRICT_PROVENANCE: "false",
+    });
+    assert.equal(rLegacy.status, 0, rLegacy.stderr);
+
+    // 3. strict-provenance: true FAIL cases (non-npmjs URL, invalid SRI, missing SRI/URL, unverified bundle)
+    const provenanceFailCases = [
+      {
+        name: "non-npmjs-host",
+        pkg: {
+          version: "1.0.0",
+          license: "MIT",
+          resolved: "https://evil.example.com/pkg/-/pkg-1.0.0.tgz",
+          integrity: sri512("pkg@1.0.0"),
+        },
+        reason: "invalid_resolved_url",
+      },
+      {
+        name: "http-npmjs",
+        pkg: {
+          version: "1.0.0",
+          license: "MIT",
+          resolved: "http://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+          integrity: sri512("pkg@1.0.0"),
+        },
+        reason: "invalid_resolved_url",
+      },
+      {
+        name: "invalid-sri-alg",
+        pkg: {
+          version: "1.0.0",
+          license: "MIT",
+          resolved: "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+          integrity: "sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        },
+        reason: "invalid_integrity_sri",
+      },
+      {
+        name: "invalid-sri-len",
+        pkg: {
+          version: "1.0.0",
+          license: "MIT",
+          resolved: "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+          integrity: "sha512-AAAA==",
+        },
+        reason: "invalid_integrity_sri",
+      },
+      {
+        name: "missing-sri",
+        pkg: {
+          version: "1.0.0",
+          license: "MIT",
+          resolved: "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+        },
+        reason: "missing_integrity_sri",
+      },
+      {
+        name: "missing-resolved",
+        pkg: {
+          version: "1.0.0",
+          license: "MIT",
+          integrity: sri512("pkg@1.0.0"),
+        },
+        reason: "missing_resolved_url",
+      },
+      {
+        name: "unverified-bundle",
+        pkg: {
+          version: "1.0.0",
+          license: "MIT",
+          inBundle: true,
+        },
+        reason: "unverified_in_bundle_parent",
+      },
+    ];
+
+    for (const tc of provenanceFailCases) {
+      const lockName = `fail-${tc.name}.json`;
+      writeLock(lockName, {
+        name: "test-fail",
+        version: "1.0.0",
+        lockfileVersion: 3,
+        packages: {
+          "": { name: "test-fail", version: "1.0.0" },
+          "node_modules/target-pkg": tc.pkg,
+        },
+      });
+      const noWriteSbom = `fail-out-${tc.name}.cdx.json`;
+      const failSummary = path.join(tmp, `summary-fail-${tc.name}.md`);
+      const res = runSpdx(fastSpdxRun, {
+        LOCKFILES: lockName,
+        STRICT_PROVENANCE: "true",
+        SBOM_OUT: noWriteSbom,
+        GITHUB_STEP_SUMMARY: failSummary,
+      });
+      assert.equal(res.status, 1, `Expected exit 1 for ${tc.name}, got ${res.status}`);
+      assert.ok(res.stderr.includes(tc.reason), `Expected ${tc.reason} in stderr for ${tc.name}: ${res.stderr}`);
+      assert.equal(fs.existsSync(path.join(tmp, noWriteSbom)), false, `Must not write SBOM on failure (${tc.name})`);
+      assert.equal(fs.existsSync(failSummary), false, `Must not write SBOM summary on failure (${tc.name})`);
+    }
+
+    // Invalid boolean for strict-provenance -> fail-closed exit 2
+    const rBadBool = runSpdx(fastSpdxRun, { STRICT_PROVENANCE: "yes" });
+    assert.equal(rBadBool.status, 2);
+
+    // 4. S6 confinement blocks traversal, absolute paths, control/BiDi, symlinks, and directory targets (exit 2)
+    const extTarget = path.join(outside, "sentinel.json");
+    fs.writeFileSync(extTarget, "DO_NOT_TOUCH\n");
+    const extDangling = path.join(outside, "never-create.json");
+    fs.symlinkSync(outside, path.join(tmp, "linked_dir"));
+    fs.symlinkSync(extTarget, path.join(tmp, "sym-existing.cdx.json"));
+    fs.symlinkSync(extDangling, path.join(tmp, "sym-dangling.cdx.json"));
+    fs.mkdirSync(path.join(tmp, "existing-dir"));
+
+    const badSbomPaths = [
+      "../escape.cdx.json",
+      "reports/../../escape.cdx.json",
+      path.join(outside, "abs.cdx.json"),
+      "-leading-dash.cdx.json",
+      "bad\nname.cdx.json",
+      "bad\u202Ebidi.cdx.json",
+      "linked_dir/escape.cdx.json",
+      "sym-existing.cdx.json",
+      "sym-dangling.cdx.json",
+      "existing-dir",
+      "reports/",
+    ];
+
+    for (const badOut of badSbomPaths) {
+      const rBad = runSpdx(fastSpdxRun, {
+        STRICT_PROVENANCE: "true",
+        SBOM_OUT: badOut,
+      });
+      assert.equal(rBad.status, 2, `Expected fail-closed exit 2 for unsafe sbom-out: ${JSON.stringify(badOut)}`);
+    }
+    assert.equal(fs.readFileSync(extTarget, "utf8"), "DO_NOT_TOUCH\n");
+    assert.equal(fs.existsSync(extDangling), false);
+    assert.equal(fs.existsSync(path.join(outside, "escape.cdx.json")), false);
+
+    // Symlink GITHUB_STEP_SUMMARY -> fail-closed exit 2 (external target untouched)
+    const symSummary = path.join(tmp, "sym-summary.md");
+    fs.symlinkSync(extTarget, symSummary);
+    const rBadSummary = runSpdx(fastSpdxRun, {
+      STRICT_PROVENANCE: "true",
+      SBOM_OUT: "reports/sbom-sym-summary.cdx.json",
+      GITHUB_STEP_SUMMARY: symSummary,
+    });
+    assert.equal(rBadSummary.status, 2);
+    assert.equal(fs.readFileSync(extTarget, "utf8"), "DO_NOT_TOUCH\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });

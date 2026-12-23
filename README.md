@@ -1,83 +1,53 @@
-# pudu-ci-workflows (Reusable GitHub Actions · `MIT` · `0 €/mes`)
+# pudu-ci-workflows
 
-Generic, hardened **Reusable Workflows** (`on: workflow_call`) for Node.js repositories, designed to run on GitHub Free (`0 €/mes`) with strict supply-chain pinning, least-privilege permissions, and Fail-Fast CI lanes.
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-Reusable%20Workflows-2088FF?logo=githubactions&logoColor=white)
+![Dependabot Cooldown](https://img.shields.io/badge/Dependabot-72h%20Cooldown-025E8C?logo=dependabot&logoColor=white)
+![Cost](https://img.shields.io/badge/GitHub%20Free-0%20%E2%82%AC%2Fmo-2ea44f)
 
-> **Architecture note:** `ci-node-fast.yml` and `ci-node-full.yml` are a modular split of the planned `ci-node.yml` workflow so callers can run the Fast Lane (`< 90 s` / docs-only `< 30 s`, zero Chromium) on every push and gate the Full Lane (builds, cached Playwright E2E, Trivy FS) on non-draft PRs and `main`.
+Hardened, zero-cost **Reusable GitHub Actions Workflows** (`on: workflow_call`) for Node.js and Docs-as-Code repositories—built with immutable SHA-40 action pinning, SHA-256-verified security binaries, SPDX license/provenance gates, CycloneDX 1.5 SBOM output, and least-privilege permissions.
+
+## Why This Exists
+
+Small teams and independent maintainers often face a false trade-off between **fast feedback** and **supply-chain rigor** on GitHub Free. `pudu-ci-workflows` splits CI into four modular, repo-agnostic lanes so every push gets sub-90-second security and license checks without burning free minutes on heavyweight builds, while PRs, `main`, and weekly schedules enforce deeper scans.
+
+```mermaid
+flowchart LR
+  Push["Push / Draft PR"] --> Fast["ci-node-fast.yml (< 90s)"]
+  PR["Ready PR / main"] --> Fast
+  Fast --> Full["ci-node-full.yml (Build + E2E + Trivy)"]
+  Docs["Docs / Governance PR"] --> Gov["ci-governance-generic.yml (< 45s)"]
+  Cron["Weekly Schedule"] --> Weekly["security-weekly.yml (<= 10m)"]
+```
 
 ---
 
 ## 1. Included Reusable Workflows
 
-| Workflow | Trigger | Target SLO | Scope |
+| Workflow | Trigger | Target SLO | Primary Scope |
 | :--- | :---: | :---: | :--- |
-| `.github/workflows/ci-node-fast.yml` | `workflow_call` only | `< 90 s` (`< 30 s` docs-only) | `gitleaks` CLI `v8.30.1` (SHA-256, `mktemp`/`--no-same-owner`, `--verbose --redact`), optional Mermaid lint (supports spaces & `&` via comma/newline-separated targets), hardened lockfile SPDX gate (`prod`/`dev` split + scoped `SPDX_ID:package_name` exceptions + copyleft hard veto + optional `strict-provenance` npmjs/SRI checks + optional deterministic CycloneDX 1.5 JSON `sbom-out`), optional `install-deps: false` + `node-test-files` (zero `npm ci` for self-contained Node tests), or `npm ci --ignore-scripts` + fast unit script, plus deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`). |
-| `.github/workflows/ci-node-full.yml` | `workflow_call` only | Full PR / `main` | `npm ci --ignore-scripts` (default `true`), validated build scripts, optional cached Playwright E2E, and `Trivy fs` `v0.77.0` vulnerability/secret scan (CLI binary verified by SHA-256 in isolated `mktemp` dir). |
-| `.github/workflows/ci-governance-generic.yml` | `workflow_call` only | `< 45 s` (`timeout 10m`) | 100% repo-agnostic Docs-as-Code & Governance CI: `gitleaks` CLI `v8.30.1` (SHA-256), optional `node --test` directory, eval harness runner, docs/registry drift check, Mermaid lint (spaces & `&` supported), Markdown Dual Budget (`lines` & `bytes`, warn `>= 80%`, fail `> 100%`), and deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`). |
-| `.github/workflows/security-weekly.yml` | `workflow_call` only | `<= 10 m` (`< 1%` Free quota) | Scheduled weekly security hygiene (`Gitleaks v8.30.1` full history + `Trivy fs v0.77.0` + optional SPDX lockfile re-audit with `strict-provenance` and CycloneDX 1.5 `sbom-out`, plus optional production `npm audit`). |
+| [`.github/workflows/ci-node-fast.yml`](./.github/workflows/ci-node-fast.yml) | `workflow_call` | `< 90 s` (`< 30 s` docs) | `Gitleaks` secret scan, hardened lockfile SPDX/provenance gate + optional CycloneDX 1.5 SBOM, fast unit or zero-install `node --test`, Mermaid lint, and `$GITHUB_STEP_SUMMARY`. |
+| [`.github/workflows/ci-node-full.yml`](./.github/workflows/ci-node-full.yml) | `workflow_call` | Ready PR / `main` | `npm ci --ignore-scripts`, validated build scripts, optional cached Playwright E2E, and `Trivy fs` vulnerability/secret scan. |
+| [`.github/workflows/ci-governance-generic.yml`](./.github/workflows/ci-governance-generic.yml) | `workflow_call` | `< 45 s` (`timeout 10m`) | Repo-agnostic Docs-as-Code CI: `Gitleaks`, optional `node --test` dir, eval harness, registry drift check, Mermaid lint, Markdown Dual Budget (`lines` & `bytes`), and `$GITHUB_STEP_SUMMARY`. |
+| [`.github/workflows/security-weekly.yml`](./.github/workflows/security-weekly.yml) | `workflow_call` | `<= 10 m` (`< 1%` quota) | Full-history `Gitleaks`, `Trivy fs`, optional lockfile SPDX + `strict-provenance` + CycloneDX 1.5 SBOM re-audit, and optional production `npm audit`. |
+
+<details>
+<summary>Detailed security & execution capabilities per workflow</summary>
+
+- **`ci-node-fast.yml`:** `gitleaks` CLI `v8.30.1` (SHA-256 verified, `mktemp`/`--no-same-owner`, `--verbose --redact`); optional Mermaid lint (supports spaces & `&` via comma/newline-separated targets); hardened lockfile SPDX gate (`prod`/`dev` split, scoped `SPDX_ID:package_name` exceptions, copyleft hard veto, optional `strict-provenance` npmjs/SRI checks, optional deterministic CycloneDX 1.5 JSON `sbom-out`); optional `install-deps: false` + `node-test-files` (zero `npm ci` for self-contained Node tests) or `npm ci --ignore-scripts` + fast unit script; deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`).
+- **`ci-node-full.yml`:** `npm ci --ignore-scripts` (default `true`), validated build scripts, optional cached Playwright E2E, and `Trivy fs` `v0.77.0` vulnerability/secret scan (CLI binary verified by SHA-256 in isolated `mktemp` dir).
+- **`ci-governance-generic.yml`:** `gitleaks` CLI `v8.30.1` (SHA-256), optional `node --test` directory, eval harness runner, docs/registry drift check, Mermaid lint (spaces & `&` supported), Markdown Dual Budget (`lines` & `bytes`, warn `>= 80%`, fail `> 100%`), and deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`).
+- **`security-weekly.yml`:** Scheduled weekly security hygiene (`Gitleaks v8.30.1` full history + `Trivy fs v0.77.0` + optional SPDX lockfile re-audit with `strict-provenance` and CycloneDX 1.5 `sbom-out`, plus optional production `npm audit`).
+
+</details>
 
 ---
 
-## 2. Mandatory Pre-Publication Verification (`Gate H3` · Human-Only)
-
-> **Publication Gate (`H3`):** Creating the public GitHub repository and pushing this directory is strictly a **human-only action**. Before publishing, verify every placeholder and security control below.
-
-### A. Pinned GitHub Actions (40-Char Immutable SHA) & Re-Verification
-Never leave `REPLACE_WITH_VERIFIED_SHA40` or mutable tags (`@v4`, `@main`) in production workflows. All four reusable workflows are pinned to the immutable commit SHAs verified on **`2026-12-10`**:
-
-| Action | Tag | Pinned SHA-40 (`2026-12-10`) |
-| :--- | :---: | :--- |
-| `actions/checkout` | `v4` | `11d5960a326750d5838078e36cf38b85af677262` |
-| `actions/setup-node` | `v4` | `49933ea5288caeca8642d1e84afbd3f7d6820020` |
-| `actions/cache` | `v4` | `0057852bfaa89a56745cba8c7296529d2fc39830` |
-
-To re-verify or rotate pins live on your workstation before publication or upgrades:
-
-```bash
-git ls-remote --tags https://github.com/actions/checkout.git 'refs/tags/v4*' | tail -n 10
-git ls-remote --tags https://github.com/actions/setup-node.git 'refs/tags/v4*' | tail -n 10
-git ls-remote --tags https://github.com/actions/cache.git 'refs/tags/v4*' | tail -n 10
-```
-
-*(Prefer the dereferenced `^{}` commit SHA when a tag is annotated. Future upgrades to Node 24 Action majors remain explicitly **`unverified / H3-gated`** until human verification via `git ls-remote` + upstream `LICENSE` review on the exact tag.)*
-
-### B. Pinned CLI Binary SHA-256 Checksums & Upstream `LICENSE` Check
-Both `gitleaks` and `trivy` are downloaded over HTTPS (`curl --proto '=https' --tlsv1.2`), verified via `sha256sum -c`, and extracted into an ephemeral `mktemp -d` directory with `tar --no-same-owner` (zero `curl | sh`, and **never** `gitleaks/gitleaks-action`, which requires a paid commercial license on GitHub Organizations):
-
-| CLI Tarball (CI-Only) | Tag | Pinned SHA-256 (`2026-12-10`) | Upstream `LICENSE` (Verified `2026-12-11`) |
-| :--- | :---: | :--- | :---: |
-| `gitleaks_8.30.1_linux_x64.tar.gz` | `v8.30.1` | `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb` | **`MIT`** *(verified `2026-12-11`)* |
-| `trivy_0.77.0_Linux-64bit.tar.gz` | `v0.77.0` | `c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6` | **`Apache-2.0`** *(verified `2026-12-11`)* |
-
-```bash
-# Gitleaks v8.30.1 (linux_x64)
-curl --proto '=https' --tlsv1.2 -fsSL \
-  "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_checksums.txt" \
-  | grep "gitleaks_8.30.1_linux_x64.tar.gz"
-
-# Trivy v0.77.0 (Linux-64bit)
-TRIVY_VER="0.77.0"
-curl --proto '=https' --tlsv1.2 -fsSL \
-  "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VER}/trivy_${TRIVY_VER}_checksums.txt" \
-  | grep "trivy_${TRIVY_VER}_Linux-64bit.tar.gz"
-```
-
-Upstream `LICENSE` files at the exact pinned release tags were verified on `2026-12-11` (`gitleaks v8.30.1` = `MIT`; `trivy v0.77.0` = `Apache-2.0`).
-
-### C. Enable Free Branch Protection on `main` (`0 €`)
-Because `pudu-ci-workflows` is a **public** repository, GitHub provides free Branch Protection on `main`:
-1. Open **Settings → Branches → Add branch protection rule** for `main`.
-2. Enable **Require a pull request before merging** (`>= 1` approval, dismiss stale approvals).
-3. Disable **Allow force pushes** and **Allow deletions**.
-4. Enable **Require linear history** (recommended) and **Do not allow bypassing the above settings**.
-
-### D. Public Hygiene Check (Mandatory Before First Push)
-Confirm zero private secrets, zero private hostnames/FQDNs, zero internal filesystem paths, zero private account/channel IDs, and zero proprietary, non-commercial, or sanctioned datasets exist anywhere in this directory (generic CI logic and synthetic fixtures only).
-
----
-
-## 3. Caller Usage Example (Pin by Immutable SHA-40 Only)
+## 2. Caller Usage Examples (Immutable SHA-40 Pinning Only)
 
 Callers MUST pin reusable workflows by an immutable **40-character commit SHA** (never `@main`):
+
+### Node.js Fast + Full Lanes
 
 ```yaml
 name: CI
@@ -96,7 +66,7 @@ concurrency:
 
 jobs:
   fast:
-    uses: <owner>/pudu-ci-workflows/.github/workflows/ci-node-fast.yml@<40-CHAR-COMMIT-SHA>
+    uses: Victoriabri/pudu-ci-workflows/.github/workflows/ci-node-fast.yml@<40-CHAR-COMMIT-SHA>
     with:
       node-version: "22"
       ignore-scripts: true
@@ -107,7 +77,7 @@ jobs:
   full:
     needs: [fast]
     if: github.event_name == 'push' || github.event.pull_request.draft == false
-    uses: <owner>/pudu-ci-workflows/.github/workflows/ci-node-full.yml@<40-CHAR-COMMIT-SHA>
+    uses: Victoriabri/pudu-ci-workflows/.github/workflows/ci-node-full.yml@<40-CHAR-COMMIT-SHA>
     with:
       node-version: "22"
       ignore-scripts: true
@@ -116,13 +86,13 @@ jobs:
 
 *(Note: `ready_for_review` belongs strictly on the caller's `on.pull_request.types` — never inside reusable `on: workflow_call` — so Draft PRs trigger the `full` job automatically once marked ready.)*
 
-### Governance & Weekly Security Caller Examples
+### Governance / Docs-as-Code & Weekly Security Lanes
 
 ```yaml
 # Governance / Docs-as-Code repository
 jobs:
   governance:
-    uses: <owner>/pudu-ci-workflows/.github/workflows/ci-governance-generic.yml@<40-CHAR-COMMIT-SHA>
+    uses: Victoriabri/pudu-ci-workflows/.github/workflows/ci-governance-generic.yml@<40-CHAR-COMMIT-SHA>
     with:
       node-version: "22"
       node-test-dir: "tools"
@@ -147,7 +117,7 @@ permissions:
 
 jobs:
   weekly-security:
-    uses: <owner>/pudu-ci-workflows/.github/workflows/security-weekly.yml@<40-CHAR-COMMIT-SHA>
+    uses: Victoriabri/pudu-ci-workflows/.github/workflows/security-weekly.yml@<40-CHAR-COMMIT-SHA>
     with:
       run-gitleaks: true
       run-trivy: true
@@ -167,9 +137,23 @@ Both `ci-node-fast.yml` and `security-weekly.yml` (when `lockfiles` is configure
 
 ---
 
-## 4. Third-Party CI Tooling & Licensing Notice (CI-Only / No Redistribution)
+## 3. Local Policy Verification (Zero External Dependencies)
 
-- This repository is licensed under **`MIT`** (see [LICENSE](./LICENSE)).
-- External CI utilities downloaded at runtime (`gitleaks` CLI `v8.30.1`, `Trivy` CLI `v0.77.0`, GitHub Actions, and optional Playwright Chromium browsers) are used **strictly inside ephemeral CI runners for verification/testing** and are **never packaged, embedded, or redistributed** in release artifacts or commercial deliverables.
-- **Compliance Verification (`2026-12-11`):** Binary SHA-256 checksums (`2026-12-10`, re-verified `2026-12-11`) and upstream `LICENSE` files at exact release tags (`gitleaks v8.30.1` = `MIT`; `trivy v0.77.0` = `Apache-2.0`) were human-verified before public publication.
-- `gitleaks/gitleaks-action` is intentionally excluded to preserve `0 €/mes` operation without commercial Action license obligations.
+This repository ships with a self-contained Node.js policy and offline execution test suite ([`tests/workflows-policy.test.mjs`](./tests/workflows-policy.test.mjs)) requiring **zero npm dependencies**:
+
+```bash
+node --test tests/workflows-policy.test.mjs
+```
+
+The suite deterministically verifies:
+- **Workflow hardening:** SPDX `MIT` headers, `workflow_call` triggers, `permissions: contents: read`, `persist-credentials: false`, immutable SHA-40 action pins, and zero `${{ }}` interpolation inside `run:` blocks.
+- **Supply-chain checksums & quotas:** Verified `Gitleaks` and `Trivy` SHA-256 checksums and `security-weekly.yml` timeout `<= 10m`.
+- **Offline execution & parity:** Real `spdx_gate` execution (`strict-provenance` PASS/FAIL, deterministic CycloneDX 1.5 SBOM with `0600` permissions, workspace symlink confinement), `dual_budget` → `$GITHUB_STEP_SUMMARY` wiring, YAML `safe_load` parsing, and public-repo hygiene checks.
+
+---
+
+## 4. Supply-Chain Pinning, Security & Licensing
+
+- **Pinning & Verification Policy:** Full tables of pinned GitHub Action SHA-40 commits (`actions/checkout`, `actions/setup-node`, `actions/cache`), CLI binary SHA-256 checksums (`gitleaks v8.30.1`, `trivy v0.77.0`), live re-verification commands, and recommended branch protection settings are documented in [**`SECURITY.md`**](./SECURITY.md).
+- **License:** This repository is licensed under **`MIT`** (see [`LICENSE`](./LICENSE)).
+- **Third-Party CI Tooling (CI-Only / No Redistribution):** External CI utilities downloaded at runtime (`gitleaks` CLI `v8.30.1` `MIT`, `Trivy` CLI `v0.77.0` `Apache-2.0`, GitHub Actions, and optional Playwright Chromium browsers) run **strictly inside ephemeral CI runners for verification/testing** and are never packaged or redistributed in release artifacts. `gitleaks/gitleaks-action` is intentionally excluded to preserve `0 €/mo` operation without commercial Action license obligations.

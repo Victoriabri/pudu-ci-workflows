@@ -1251,6 +1251,7 @@ jobs:
           set -euo pipefail
           SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
           WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          cd "${WS_REAL}"
           assert_confined_path() {
             local target="$1"
             local cur="."
@@ -1299,11 +1300,13 @@ jobs:
           const path = require('node:path');
 
           const MAX_REQ_BYTES = 4 * 1024 * 1024;
-          const CONTROL_BIDI_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C\uFEFF]|\r(?!\n)/;
+          const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+          const CONTROL_BIDI_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00A0\u1680\u2000-\u200A\u2028\u2029\u202A-\u202E\u202F\u205F\u2066-\u2069\u200E\u200F\u061C\u3000\uFEFF\uFFFD]|\r(?!\n)/;
+          const ENCODING_COOKIE_RE = /coding[:=]\s*([-\w.]+)/i;
           const HASH_OPT_RE = /^--hash=sha256:[0-9a-f]{64}$/;
           const PY_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
           const PY_VER_RE = /^[0-9]+(?:![0-9]+)?(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?$/;
-          const MARKER_SAFE_RE = /^[A-Za-z0-9_.\s"'=!<>()~-]+$/;
+          const MARKER_SAFE_RE = /^[A-Za-z0-9_. "'=!<>()~-]+$/;
           const FORBIDDEN_FLAGS = [
             '--extra-index-url', '--index-url', '-i', '--find-links', '-f',
             '--trusted-host', '--editable', '-e', '--requirement', '-r', '--constraint', '-c',
@@ -1314,7 +1317,19 @@ jobs:
             return String(s ?? '').replace(/[\x00-\x1f\x7f-\x9f\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g, '');
           }
 
-          const root = fs.realpathSync(process.cwd());
+          function hasRawBom(buf) {
+            if (buf.length >= 4) {
+              if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0xfe && buf[3] === 0xff) return true;
+              if (buf[0] === 0xff && buf[1] === 0xfe && buf[2] === 0x00 && buf[3] === 0x00) return true;
+            }
+            if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return true;
+            if (buf.length >= 2) {
+              if ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)) return true;
+            }
+            return false;
+          }
+
+          const root = fs.realpathSync(process.env.GITHUB_WORKSPACE || process.cwd());
           const rawFiles = String(process.env.REQ_FILES_NL || '').split('\n').filter(Boolean);
           const files = [];
           const seenCanon = new Set();
@@ -1350,7 +1365,9 @@ jobs:
               const st = fs.fstatSync(fd);
               if (!st.isFile()) throw new Error(`Not a regular file: ${rel}`);
               if (st.size > MAX_REQ_BYTES) throw new Error(`File exceeds ${MAX_REQ_BYTES} bytes cap: ${rel}`);
-              return fs.readFileSync(fd, 'utf8');
+              const rawBuf = fs.readFileSync(fd);
+              if (rawBuf.length > MAX_REQ_BYTES) throw new Error(`File exceeds ${MAX_REQ_BYTES} bytes cap: ${rel}`);
+              return rawBuf;
             } finally {
               fs.closeSync(fd);
             }
@@ -1387,18 +1404,40 @@ jobs:
           let hashesChecked = 0;
 
           for (const rel of files) {
-            let content;
+            let rawBuf;
             try {
-              content = readRegularReqNoFollow(rel);
+              rawBuf = readRegularReqNoFollow(rel);
             } catch (err) {
               console.error(`Failed to read ${redactS1(rel)}: ${redactS1(err.message)}`);
               process.exit(2);
+            }
+            if (hasRawBom(rawBuf)) {
+              violations.push({ file: rel, line: 1, reason: 'forbidden_bom' });
+              continue;
+            }
+            let content;
+            try {
+              content = UTF8_DECODER.decode(rawBuf);
+            } catch {
+              violations.push({ file: rel, line: 1, reason: 'invalid_utf8_encoding' });
+              continue;
             }
             if (CONTROL_BIDI_RE.test(content)) {
               violations.push({ file: rel, line: 1, reason: 'unsafe_control_or_bidi_char' });
               continue;
             }
             const rawLines = content.split(/\r?\n/);
+            let badCookieLine = 0;
+            for (let i = 0; i < Math.min(2, rawLines.length); i += 1) {
+              if (rawLines[i].trimStart().startsWith('#') && ENCODING_COOKIE_RE.test(rawLines[i])) {
+                badCookieLine = i + 1;
+                break;
+              }
+            }
+            if (badCookieLine > 0) {
+              violations.push({ file: rel, line: badCookieLine, reason: 'forbidden_encoding_cookie' });
+              continue;
+            }
             const entries = [];
             let buf = '';
             let startLine = 0;
@@ -1487,7 +1526,7 @@ jobs:
                 const ch = entry.text[i];
                 if (q) { if (ch === q) q = null; }
                 else if (ch === '"' || ch === "'") q = ch;
-                else if (ch === '-' && i > 0 && /\s/.test(entry.text[i - 1])) { optIdx = i; break; }
+                else if (ch === '-' && i > 0 && entry.text[i - 1] === ' ') { optIdx = i; break; }
               }
               if (q !== null) {
                 violations.push({ file: rel, line: entry.line, reason: 'unclosed_quote' });
@@ -1508,7 +1547,7 @@ jobs:
               const pkgPart = semiParts[0].trim();
               if (semiParts.length === 2) {
                 const marker = semiParts[1].trim();
-                if (!marker || !MARKER_SAFE_RE.test(marker) || marker.includes('..') || marker.includes('--')) {
+                if (!marker || !MARKER_SAFE_RE.test(marker) || marker.includes('..') || marker.includes('--') || /(?:^|\s)-/.test(marker)) {
                   violations.push({ file: rel, line: entry.line, reason: 'invalid_env_marker' });
                   continue;
                 }
@@ -1528,7 +1567,7 @@ jobs:
                 violations.push({ file: rel, line: entry.line, reason: 'missing_sha256_hash' });
                 continue;
               }
-              const optTokens = optsPart.split(/\s+/);
+              const optTokens = optsPart.split(/ +/);
               let optsOk = true;
               for (const tok of optTokens) {
                 if (!HASH_OPT_RE.test(tok)) {

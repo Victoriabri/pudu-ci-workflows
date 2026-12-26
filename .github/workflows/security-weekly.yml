@@ -51,10 +51,10 @@ on:
         type: string
         default: ""
       strict-provenance:
-        description: "Require valid registry.npmjs.org HTTPS resolved URL and strict SRI integrity hash for external packages (fail-closed)"
+        description: "Require valid registry.npmjs.org HTTPS resolved URL and strict SRI integrity hash for external packages (fail-closed; present resolved/integrity fields are always validated)"
         required: false
         type: boolean
-        default: false
+        default: true
       sbom-out:
         description: "Optional repo-relative path to write a deterministic CycloneDX 1.5 JSON SBOM on SPDX PASS (0600 atomic, workspace-confined)"
         required: false
@@ -86,12 +86,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Scan secrets with Gitleaks CLI (SHA-256 verified, CI-only)
+        id: gitleaks
         if: ${{ inputs.run-gitleaks }}
         # Prohibits gitleaks/gitleaks-action (paid org license) and curl|sh.
         # Upstream LICENSE for v8.30.1 verified 2026-12-11 (MIT).
@@ -115,6 +117,7 @@ jobs:
           "${TMP_DIR}/gitleaks" detect --source . --verbose --redact --no-banner
 
       - name: Scan filesystem with Trivy CLI (SHA-256 verified, CI-only)
+        id: trivy_scan
         if: ${{ inputs.run-trivy }}
         # Never use curl|sh or mutable action tags; verify release tarball checksum before extraction.
         # Upstream LICENSE for v0.77.0 verified 2026-12-11 (Apache-2.0).
@@ -124,7 +127,7 @@ jobs:
           TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
         run: |
           set -euo pipefail
-          if [[ ! "${TRIVY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+          if [ "${TRIVY_SHA256}" = "REPLACE_WITH_VERIFIED_SHA256" ] || [[ ! "${TRIVY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::error::TRIVY_SHA256 must be a verified 64-char hex SHA-256 checksum."
             exit 2
           fi
@@ -140,9 +143,56 @@ jobs:
           echo "${TRIVY_SHA256}  ${TARBALL}" | sha256sum -c -
           tar --no-same-owner -xzf "${TARBALL}" -C "${TMP_DIR}" trivy
           "${TMP_DIR}/trivy" --version
+          set +e
           "${TMP_DIR}/trivy" fs --scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 1 --ignore-unfixed .
+          TRIVY_GATE_RC=$?
+          set -e
+          UNFIXED_REPORT="${TMP_DIR}/trivy-unfixed.json"
+          set +e
+          "${TMP_DIR}/trivy" fs --scanners vuln --severity "HIGH,CRITICAL" --exit-code 0 --format json --output "${UNFIXED_REPORT}" .
+          TRIVY_INFO_RC=$?
+          set -e
+          UNFIXED_TOTAL="N/A"
+          UNFIXED_CRIT="N/A"
+          UNFIXED_HIGH="N/A"
+          if [ "${TRIVY_INFO_RC}" -ne 0 ]; then
+            echo "::warning::Trivy informational unfixed scan failed (exit ${TRIVY_INFO_RC}); reporting N/A."
+          elif [ -f "${UNFIXED_REPORT}" ] && command -v jq >/dev/null 2>&1; then
+            if UNFIXED_COUNTS="$(jq -r '
+              [(.Results // [])[] | (.Vulnerabilities // [])[] | select(((.FixedVersion // "") == "") and (.Severity == "CRITICAL" or .Severity == "HIGH"))] as $u |
+              "\($u | length) \($u | map(select(.Severity == "CRITICAL")) | length) \($u | map(select(.Severity == "HIGH")) | length)"
+            ' "${UNFIXED_REPORT}" 2>/dev/null)"; then
+              read -r c_tot c_crit c_high <<< "${UNFIXED_COUNTS}"
+              if [[ "${c_tot:-}" =~ ^[0-9]+$ && "${c_crit:-}" =~ ^[0-9]+$ && "${c_high:-}" =~ ^[0-9]+$ ]]; then
+                UNFIXED_TOTAL="${c_tot}"
+                UNFIXED_CRIT="${c_crit}"
+                UNFIXED_HIGH="${c_high}"
+              fi
+            fi
+          fi
+          echo "Trivy unfixed visibility (HIGH,CRITICAL): total=${UNFIXED_TOTAL}, critical=${UNFIXED_CRIT}, high=${UNFIXED_HIGH}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            if [ -L "${GITHUB_STEP_SUMMARY}" ] || { [ -e "${GITHUB_STEP_SUMMARY}" ] && [ ! -f "${GITHUB_STEP_SUMMARY}" ]; }; then
+              echo "::error::GITHUB_STEP_SUMMARY must be a regular file (symlink/non-regular blocked, S6)."
+              exit 2
+            fi
+            GATE_LABEL="PASS"
+            if [ "${TRIVY_GATE_RC}" -ne 0 ]; then
+              GATE_LABEL="FAIL (exit ${TRIVY_GATE_RC})"
+            fi
+            {
+              printf '### Trivy Unfixed Vulnerabilities Visibility (Informational)\n\n'
+              printf '| Metric | Count | Policy |\n'
+              printf '| :--- | :---: | :--- |\n'
+              printf '| **Unfixed `CRITICAL`** | `%s` | Informational (blocking scan uses `--ignore-unfixed`) |\n' "${UNFIXED_CRIT}"
+              printf '| **Unfixed `HIGH`** | `%s` | Informational (blocking scan uses `--ignore-unfixed`) |\n' "${UNFIXED_HIGH}"
+              printf '| **Unfixed Total (`HIGH,CRITICAL`)** | `%s` | Blocking gate (`%s`): `%s` |\n\n' "${UNFIXED_TOTAL}" "${TRIVY_SEVERITY}" "${GATE_LABEL}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${TRIVY_GATE_RC}"
 
       - name: Setup Node.js (when SPDX or npm audit enabled)
+        id: setup_node
         if: ${{ inputs.lockfiles != '' || inputs.run-npm-audit }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -166,12 +216,13 @@ jobs:
           const crypto = require('node:crypto');
 
           const TOOL_NAME = 'pudu-ci-workflows-spdx';
-          const TOOL_VERSION = '1.2.0';
+          const TOOL_VERSION = '1.3.0';
           const MAX_LOCKFILE_BYTES = 16 * 1024 * 1024;
           const MAX_SPDX_EXPR_LEN = 512;
           const MAX_PAREN_DEPTH = 32;
           const SRI_LEN = { sha256: 44, sha384: 64, sha512: 88 };
           const SRI_BYTES = { sha256: 32, sha384: 48, sha512: 64 };
+          const SRI_PAD = Object.freeze({ sha256: '=', sha384: '', sha512: '==' });
           const SRI_CDX_ALG = Object.freeze({ sha256: 'SHA-256', sha384: 'SHA-384', sha512: 'SHA-512' });
           const SRI_TOKEN_RE = /^(sha256|sha384|sha512)-([A-Za-z0-9+/]+={0,2})$/;
           const CONTROL_BIDI_RE = /[\x00-\x1f\x7f\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/;
@@ -193,12 +244,12 @@ jobs:
           const baseProd = new Set(['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', '0BSD']);
           const parseList = (v) => String(v || '').split(',').map((s) => s.trim()).filter(Boolean);
 
-          const rawStrict = String(process.env.STRICT_PROVENANCE ?? 'false').trim();
+          const rawStrict = String(process.env.STRICT_PROVENANCE ?? 'true').trim();
           if (rawStrict !== '' && rawStrict !== 'true' && rawStrict !== 'false') {
             console.error(`Invalid strict-provenance value (expected boolean): ${redactS1Text(rawStrict)}`);
             process.exit(2);
           }
-          const strictProvenance = rawStrict === 'true';
+          const strictProvenance = rawStrict !== 'false';
 
           const rawSbomOut = process.env.SBOM_OUT ?? '';
 
@@ -370,26 +421,36 @@ jobs:
           }
 
           function isValidResolvedUrl(raw) {
-            if (typeof raw !== 'string' || !raw || raw.length > 2048 || raw.includes('\0')) return false;
+            if (typeof raw !== 'string' || !raw || raw.length > 2048 || CONTROL_BIDI_RE.test(raw) || raw.trim() !== raw) return false;
+            if (raw.includes('..') || raw.includes('\\') || raw.includes('?') || raw.includes('#')) return false;
             let u;
             try { u = new URL(raw); } catch { return false; }
             return (
               u.protocol === 'https:' && u.hostname === 'registry.npmjs.org' && u.port === '' &&
               u.username === '' && u.password === '' && u.search === '' && u.hash === '' &&
               u.pathname.startsWith('/') && u.pathname.length > 5 && u.pathname.endsWith('.tgz') &&
-              !u.pathname.includes('..') && !u.pathname.includes('\\')
+              !u.pathname.includes('..') && !u.pathname.includes('\\') && !/%2e|%5c/i.test(u.pathname)
             );
           }
 
           function isValidSri(raw) {
-            if (typeof raw !== 'string') return false;
+            if (typeof raw !== 'string' || CONTROL_BIDI_RE.test(raw)) return false;
             const trimmed = raw.trim();
             if (!trimmed || trimmed.length > 512) return false;
-            for (const part of trimmed.split(/\s+/)) {
+            for (const part of trimmed.split(/ +/)) {
               const m = SRI_TOKEN_RE.exec(part);
-              if (!m || m[2].length !== SRI_LEN[m[1]]) return false;
-              const decoded = Buffer.from(m[2], 'base64');
-              if (decoded.length !== SRI_BYTES[m[1]] || decoded.toString('base64') !== m[2]) return false;
+              if (!m) return false;
+              const alg = m[1];
+              const b64 = m[2];
+              const pad = SRI_PAD[alg];
+              if (b64.length !== SRI_LEN[alg]) return false;
+              if (pad) {
+                if (!b64.endsWith(pad) || b64.slice(0, -pad.length).includes('=')) return false;
+              } else if (b64.includes('=')) {
+                return false;
+              }
+              const decoded = Buffer.from(b64, 'base64');
+              if (decoded.length !== SRI_BYTES[alg] || decoded.toString('base64') !== b64) return false;
             }
             return true;
           }
@@ -397,7 +458,7 @@ jobs:
           function parseValidSriHashes(raw) {
             if (!isValidSri(raw)) return [];
             const hashes = [];
-            for (const part of raw.trim().split(/\s+/)) {
+            for (const part of raw.trim().split(/ +/)) {
               const m = SRI_TOKEN_RE.exec(part);
               const alg = SRI_CDX_ALG[m[1]];
               const hex = Buffer.from(m[2], 'base64').toString('hex');
@@ -412,6 +473,7 @@ jobs:
               const idx = cur.lastIndexOf('/node_modules/');
               if (idx <= 0) return null;
               const parentPath = cur.slice(0, idx);
+              if (!Object.prototype.hasOwnProperty.call(lockPackages, parentPath)) return null;
               const parentMeta = lockPackages[parentPath];
               if (!parentMeta || typeof parentMeta !== 'object' || Array.isArray(parentMeta)) return null;
               if (parentMeta.inBundle === true) { cur = parentPath; continue; }
@@ -704,7 +766,9 @@ jobs:
               usedBomRefs.add(bomRef);
 
               const isSingleCanonicalSpdx =
-                SPDX_ID_RE.test(item.elected_license) && !/^LicenseRef-/i.test(item.elected_license);
+                SPDX_ID_RE.test(item.elected_license) &&
+                !/^LicenseRef-/i.test(item.elected_license) &&
+                !item.elected_license.endsWith('+');
               const licenses = isSingleCanonicalSpdx
                 ? [{ license: { id: item.elected_license } }]
                 : [{ expression: item.elected_license }];
@@ -761,23 +825,74 @@ jobs:
             };
           }
 
-          function buildWorkspaceMatchers(lock) {
-            const rootPkg =
-              lock.packages && lock.packages[''] && typeof lock.packages[''] === 'object'
-                ? lock.packages['']
-                : {};
-            const rawWs = Array.isArray(rootPkg.workspaces)
-              ? rootPkg.workspaces
-              : Array.isArray(rootPkg.workspaces?.packages)
-                ? rootPkg.workspaces.packages
+          function isSafeWorkspaceRel(relPath) {
+            if (typeof relPath !== 'string' || !relPath || relPath.length > 256 || CONTROL_BIDI_RE.test(relPath) || !REL_SAFE_PATH_RE.test(relPath)) {
+              return false;
+            }
+            if (relPath.startsWith('/') || relPath.startsWith('-') || relPath.includes('..') || relPath.includes('\\')) {
+              return false;
+            }
+            return relPath.split('/').every((s) => s && s !== '.' && s !== '..' && s !== 'node_modules');
+          }
+
+          function compileWorkspacePatterns(rawWs) {
+            const list = Array.isArray(rawWs)
+              ? rawWs
+              : Array.isArray(rawWs?.packages)
+                ? rawWs.packages
                 : [];
-            return rawWs
+            return list
               .map((w) => String(w || '').trim().replace(/^\.\//, '').replace(/\/+$/, ''))
-              .filter((w) => w.length > 0 && w.length <= 200 && (w.match(/\*/g) || []).length <= 4)
+              .filter((w) => {
+                if (!w || w.length > 200 || w === '*' || CONTROL_BIDI_RE.test(w)) return false;
+                if (w.startsWith('/') || w.startsWith('-') || w.includes('..') || w.includes('\\')) return false;
+                if ((w.match(/\*/g) || []).length > 4) return false;
+                return w.split('/').every((s) => s && s !== '.' && s !== '..' && s !== 'node_modules' && (s.match(/\*/g) || []).length <= 1);
+              })
               .map((pat) => {
                 const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]+');
                 return new RegExp(`^${escaped}$`);
               });
+          }
+
+          function readRegularJsonNoFollow(absPath, optional) {
+            const relNorm = path.relative(root, absPath);
+            if (!relNorm || relNorm === '..' || relNorm.startsWith('..' + path.sep) || path.isAbsolute(relNorm)) {
+              throw new Error(`Path escapes workspace (S6): ${absPath}`);
+            }
+            let cur = root;
+            for (const seg of relNorm.split(path.sep).filter(Boolean)) {
+              cur = path.join(cur, seg);
+              let st;
+              try {
+                st = fs.lstatSync(cur);
+              } catch (err) {
+                if (optional && err && err.code === 'ENOENT') return null;
+                throw err;
+              }
+              if (st.isSymbolicLink()) {
+                throw new Error(`Symlink blocked (S6 fail-closed): ${cur}`);
+              }
+            }
+            let fd;
+            try {
+              fd = fs.openSync(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+            } catch (err) {
+              if (optional && err && err.code === 'ENOENT') return null;
+              throw err;
+            }
+            try {
+              const fstat = fs.fstatSync(fd);
+              if (!fstat.isFile()) throw new Error(`Not a regular file: ${relNorm}`);
+              if (fstat.size > MAX_LOCKFILE_BYTES) throw new Error(`File exceeds ${MAX_LOCKFILE_BYTES} bytes cap: ${relNorm}`);
+              const parsed = JSON.parse(fs.readFileSync(fd, 'utf8'));
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error(`Invalid JSON object: ${relNorm}`);
+              }
+              return parsed;
+            } finally {
+              fs.closeSync(fd);
+            }
           }
 
           function extractLicenseExpressions(meta) {
@@ -840,12 +955,38 @@ jobs:
               process.exit(2);
             }
 
-            const wsMatchers = buildWorkspaceMatchers(lock);
-            const isDeclaredWorkspace = (p) => wsMatchers.some((re) => re.test(p));
             const rootEntry =
               lock.packages[''] && typeof lock.packages[''] === 'object' && !Array.isArray(lock.packages[''])
                 ? lock.packages['']
                 : {};
+            const lockDir = path.dirname(path.resolve(root, rel));
+            const lockWsMatchers = compileWorkspacePatterns(rootEntry.workspaces);
+            let diskRootPkg = null;
+            try {
+              diskRootPkg = readRegularJsonNoFollow(path.join(lockDir, 'package.json'), true);
+            } catch (err) {
+              console.error(`Failed to read package.json beside ${rel}: ${redactS1Text(err.message)}`);
+              process.exit(2);
+            }
+            const diskWsMatchers = diskRootPkg ? compileWorkspacePatterns(diskRootPkg.workspaces) : [];
+            const isDeclaredWorkspace = (p) =>
+              isSafeWorkspaceRel(p) &&
+              lockWsMatchers.some((re) => re.test(p)) &&
+              diskWsMatchers.some((re) => re.test(p));
+            const wsManifestCache = new Map();
+            const getVerifiedWorkspaceManifest = (wsRel) => {
+              if (!isDeclaredWorkspace(wsRel)) return { status: 'undeclared', manifest: null };
+              if (wsManifestCache.has(wsRel)) return wsManifestCache.get(wsRel);
+              let res;
+              try {
+                const manifest = readRegularJsonNoFollow(path.join(lockDir, wsRel, 'package.json'), true);
+                res = manifest ? { status: 'ok', manifest } : { status: 'missing', manifest: null };
+              } catch (err) {
+                res = { status: 'error', manifest: null, error: redactS1Text(err.message) };
+              }
+              wsManifestCache.set(wsRel, res);
+              return res;
+            };
             const rootLockName =
               typeof rootEntry.name === 'string' && rootEntry.name.trim()
                 ? rootEntry.name.trim()
@@ -867,40 +1008,101 @@ jobs:
                 failures.push({ lockfile: rel, package: pkgPath, env: 'prod', license: 'INVALID', reason: 'invalid_package_metadata' });
                 continue;
               }
+              const hasResolved = Object.prototype.hasOwnProperty.call(meta, 'resolved') && meta.resolved !== undefined;
+              const hasIntegrity = Object.prototype.hasOwnProperty.call(meta, 'integrity') && meta.integrity !== undefined;
+              const isDev = Boolean(meta.dev || meta.devOptional);
+              const env = isDev ? 'dev' : 'prod';
+
               if (meta.link === true) {
-                // Skip symlink entry strictly when target is a distinct declared workspace (prevents self-link/dev downgrade bypass).
-                const target = String(meta.resolved || '').replace(/^\.\//, '');
-                if (target && target !== pkgPath && isDeclaredWorkspace(target)) {
+                // Skip symlink entry strictly when target is a distinct declared workspace existing on disk and in lock.packages,
+                // bound to a node_modules/* path matching the workspace name and without prod->dev downgrade.
+                const isNodeModulesLink = pkgPath.startsWith('node_modules/') || pkgPath.includes('/node_modules/');
+                const target = typeof meta.resolved === 'string' ? meta.resolved.replace(/^\.\//, '') : '';
+                const targetMeta =
+                  target && target !== pkgPath && Object.prototype.hasOwnProperty.call(lock.packages, target)
+                    ? lock.packages[target]
+                    : null;
+                const targetIsDev = Boolean(targetMeta && (targetMeta.dev || targetMeta.devOptional));
+                const targetMetaValid =
+                  targetMeta &&
+                  typeof targetMeta === 'object' &&
+                  !Array.isArray(targetMeta) &&
+                  targetMeta.link !== true &&
+                  targetMeta.inBundle !== true &&
+                  !Object.prototype.hasOwnProperty.call(targetMeta, 'resolved') &&
+                  !Object.prototype.hasOwnProperty.call(targetMeta, 'integrity') &&
+                  (isDev || !targetIsDev);
+                const targetWs = targetMetaValid ? getVerifiedWorkspaceManifest(target) : null;
+                const linkPkgName = extractPkgName(pkgPath, '');
+                const diskTargetName = targetWs?.manifest?.name ? String(targetWs.manifest.name).trim() : '';
+                const lockTargetName = targetMeta?.name ? String(targetMeta.name).trim() : '';
+                const targetNameConsistent =
+                  (!diskTargetName || diskTargetName === linkPkgName) &&
+                  (!lockTargetName || !diskTargetName || lockTargetName === diskTargetName);
+                if (
+                  isNodeModulesLink &&
+                  !hasIntegrity &&
+                  meta.inBundle !== true &&
+                  targetWs &&
+                  targetWs.status === 'ok' &&
+                  targetNameConsistent
+                ) {
                   continue;
                 }
               }
-              const isLocalWorkspace = !pkgPath.includes('node_modules/') && isDeclaredWorkspace(pkgPath);
-              if (
-                isLocalWorkspace &&
-                !meta.resolved &&
-                !Object.prototype.hasOwnProperty.call(meta, 'license') &&
-                !Object.prototype.hasOwnProperty.call(meta, 'licenses')
-              ) {
+
+              const declaredWs = isDeclaredWorkspace(pkgPath);
+              const wsLookup = declaredWs ? getVerifiedWorkspaceManifest(pkgPath) : { status: 'undeclared', manifest: null };
+              const wsManifest = wsLookup.status === 'ok' ? wsLookup.manifest : null;
+              const wsMetaUnexpected = declaredWs && (hasResolved || hasIntegrity || meta.link === true || meta.inBundle === true);
+              const wsNameMismatch =
+                wsManifest !== null &&
+                Boolean(meta.name) &&
+                Boolean(wsManifest.name) &&
+                String(meta.name).trim() !== String(wsManifest.name).trim();
+              const isLocalWorkspace = declaredWs && wsManifest !== null && !wsMetaUnexpected && !wsNameMismatch;
+              const metaHasLic =
+                Object.prototype.hasOwnProperty.call(meta, 'license') ||
+                Object.prototype.hasOwnProperty.call(meta, 'licenses');
+              const diskHasLic =
+                wsManifest !== null &&
+                (Object.prototype.hasOwnProperty.call(wsManifest, 'license') ||
+                  Object.prototype.hasOwnProperty.call(wsManifest, 'licenses'));
+              if (isLocalWorkspace && !metaHasLic && !diskHasLic) {
                 continue;
               }
 
               checked += 1;
-              const isDev = Boolean(meta.dev || meta.devOptional);
-              const env = isDev ? 'dev' : 'prod';
               const pkgName = typeof meta.name === 'string' ? meta.name.trim() : '';
-              const exprs = extractLicenseExpressions(meta);
+              const lockExprs = extractLicenseExpressions(meta);
+              const diskExprs = wsManifest !== null ? extractLicenseExpressions(wsManifest) : [];
+              const invalidLic = (metaHasLic && lockExprs.length === 0) || (diskHasLic && diskExprs.length === 0);
+              const exprs = invalidLic ? [] : [...new Set([...lockExprs, ...diskExprs])];
               const licenseLabel = exprs.length > 0 ? exprs.join(' | ') : 'MISSING';
 
-              const hasResolved = Object.prototype.hasOwnProperty.call(meta, 'resolved') && meta.resolved !== undefined;
-              const hasIntegrity = Object.prototype.hasOwnProperty.call(meta, 'integrity') && meta.integrity !== undefined;
+              if (declaredWs) {
+                if (wsLookup.status === 'error') {
+                  failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'invalid_workspace_manifest' });
+                } else if (wsLookup.status === 'missing') {
+                  failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'missing_workspace_manifest' });
+                }
+                if (wsMetaUnexpected) {
+                  failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'unexpected_workspace_metadata' });
+                }
+                if (wsNameMismatch) {
+                  failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'workspace_name_mismatch' });
+                }
+              }
+
+              // Always validate present resolved/integrity fields even if strict-provenance is false.
+              if (hasResolved && !isValidResolvedUrl(meta.resolved)) {
+                failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'invalid_resolved_url' });
+              }
+              if (hasIntegrity && !isValidSri(meta.integrity)) {
+                failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'invalid_integrity_sri' });
+              }
 
               if (strictProvenance) {
-                if (hasResolved && !isValidResolvedUrl(meta.resolved)) {
-                  failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'invalid_resolved_url' });
-                }
-                if (hasIntegrity && !isValidSri(meta.integrity)) {
-                  failures.push({ lockfile: rel, package: pkgPath, env, license: licenseLabel, reason: 'invalid_integrity_sri' });
-                }
                 const verifiedBundle =
                   meta.inBundle === true && findVerifiedBundleParent(lock.packages, pkgPath) !== null;
                 if (!isLocalWorkspace && !verifiedBundle) {
@@ -1034,6 +1236,7 @@ jobs:
           EOF
 
       - name: Optional production npm audit
+        id: npm_audit
         if: ${{ inputs.run-npm-audit }}
         env:
           NPM_AUDIT_DIRS: ${{ inputs.npm-audit-dirs }}
@@ -1041,7 +1244,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! "${NPM_AUDIT_LEVEL}" =~ ^(low|moderate|high|critical)$ ]]; then
-            echo "::error::Invalid npm-audit-level: ${NPM_AUDIT_LEVEL}"
+            echo "::error::Invalid npm-audit-level (expected low, moderate, high, or critical)."
             exit 2
           fi
           SAFE_DIR_RE='^[A-Za-z0-9_.][A-Za-z0-9._/-]*$'
@@ -1077,7 +1280,7 @@ jobs:
             d="${d%"${d##*[![:space:]]}"}"
             [ -z "${d}" ] && continue
             if [[ "${d}" == /* || "${d}" == -* || "${d}" == *".."* || ! "${d}" =~ ${SAFE_DIR_RE} ]]; then
-              echo "::error::Invalid repo-relative npm-audit-dirs entry: ${d}"
+              echo "::error::Invalid repo-relative npm-audit-dirs entry."
               exit 2
             fi
             assert_confined_dir "${d}"

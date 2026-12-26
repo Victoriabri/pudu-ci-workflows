@@ -140,58 +140,24 @@ test("Gitleaks and Trivy SHA-256 checksums match verified supply-chain hashes an
   assert.ok(Number(secTimeout[1]) <= 10, `security-weekly timeout must be <= 10m, got ${secTimeout[1]}`);
 });
 
-test("safe path parser & confinement helper handle spaces/'&' and block intermediate symlink escapes (S6)", () => {
-  const helperScript = [
-    "set -euo pipefail",
-    "SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'",
-    "WS_REAL=\"$(realpath -e -- \"${TEST_WS}\")\"",
-    "assert_confined_path() {",
-    "  local target=\"$1\"",
-    "  local expected_type=\"$2\"",
-    "  local cur=\".\"",
-    "  local IFS='/'",
-    "  local -a segs=()",
-    "  read -r -a segs <<< \"${target}\"",
-    "  for seg in \"${segs[@]}\"; do",
-    "    [ -z \"${seg}\" ] || [ \"${seg}\" = \".\" ] && continue",
-    "    cur=\"${cur}/${seg}\"",
-    "    if [ -L \"${cur}\" ]; then",
-    "      echo \"SYMLINK:${target}\" >&2",
-    "      exit 2",
-    "    fi",
-    "  done",
-    "  local resolved",
-    "  resolved=\"$(realpath -e -- \"${target}\" 2>/dev/null)\" || exit 2",
-    "  if [[ \"${resolved}\" != \"${WS_REAL}\" && \"${resolved}\" != \"${WS_REAL}/\"* ]]; then",
-    "    echo \"ESCAPE:${target}\" >&2",
-    "    exit 2",
-    "  fi",
-    "  if [ \"${expected_type}\" = \"file\" ] && [ ! -f \"${resolved}\" ]; then exit 2; fi",
-    "  if [ \"${expected_type}\" = \"dir\" ] && [ ! -d \"${resolved}\" ]; then exit 2; fi",
-    "}",
-    "cd \"${WS_REAL}\"",
-    "TARGET_ARR=()",
-    "while IFS= read -r raw_line; do",
-    "  raw_line=\"${raw_line%$'\\r'}\"",
-    "  t=\"${raw_line#\"${raw_line%%[![:space:]]*}\"}\"",
-    "  t=\"${t%\"${t##*[![:space:]]}\"}\"",
-    "  [ -z \"${t}\" ] && continue",
-    "  if [[ \"${t}\" == /* || \"${t}\" == -* || \"${t}\" == *\"..\"* || ! \"${t}\" =~ ${SAFE_PATH_RE} ]]; then",
-    "    echo \"INVALID:${t}\" >&2",
-    "    exit 2",
-    "  fi",
-    "  assert_confined_path \"${t}\" \"any\"",
-    "  TARGET_ARR+=(\"${t}\")",
-    "done < <(printf '%s\\n' \"${RAW_TARGETS}\" | tr ',' '\\n')",
-    "if [ \"${#TARGET_ARR[@]}\" -eq 0 ]; then exit 2; fi",
-    "printf '%s\\n' \"${TARGET_ARR[@]}\"",
-  ].join("\n");
+test("real mermaid_lint scripts from workflows handle spaces/'&' and block intermediate symlink escapes (S6)", () => {
+  const fastMermaid = extractWorkflowSteps(
+    fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8")
+  ).find((s) => s.id === "mermaid_lint");
+  const govMermaid = extractWorkflowSteps(
+    fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-governance-generic.yml"), "utf8")
+  ).find((s) => s.id === "mermaid_lint");
+  assert.ok(fastMermaid && fastMermaid.run, "ci-node-fast.yml missing mermaid_lint run block");
+  assert.ok(govMermaid && govMermaid.run, "ci-governance-generic.yml missing mermaid_lint run block");
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-path-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-out-"));
-  const scriptPath = path.join(outside, "parse.sh");
   try {
-    fs.writeFileSync(scriptPath, helperScript, { mode: 0o700 });
+    fs.mkdirSync(path.join(tmp, "tools"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "tools", "echo-args.mjs"),
+      "console.log(JSON.stringify(process.argv.slice(2)));\n"
+    );
     fs.mkdirSync(path.join(tmp, "docs", "Architecture & Design"), { recursive: true });
     fs.mkdirSync(path.join(tmp, "docs", "Guides & Playbooks"), { recursive: true });
     fs.writeFileSync(path.join(tmp, "docs", "Guides & Playbooks", "TEAM_PLAYBOOK.md"), "# ok\n");
@@ -199,60 +165,77 @@ test("safe path parser & confinement helper handle spaces/'&' and block intermed
 
     // Outside file linked through an intermediate directory symlink
     fs.writeFileSync(path.join(outside, "escape.md"), "# outside\n");
+    fs.writeFileSync(path.join(outside, "evil-linter.mjs"), "console.log('ESCAPE');\n");
     fs.symlinkSync(outside, path.join(tmp, "linked_dir"));
 
-    // Valid newline-separated paths with spaces and '&'
-    const outNewline = execFileSync("bash", [scriptPath], {
-      env: {
-        PATH: process.env.PATH,
-        TEST_WS: tmp,
-        RAW_TARGETS: "docs/Architecture & Design\ndocs/Guides & Playbooks/TEAM_PLAYBOOK.md\n",
+    const realTmp = fs.realpathSync(tmp);
+    const cases = [
+      {
+        label: "ci-node-fast.yml",
+        run: fastMermaid.run,
+        scriptVar: "MERMAID_LINT_PATH",
+        targetsVar: "MERMAID_LINT_TARGETS",
       },
-      encoding: "utf8",
-    })
-      .trim()
-      .split("\n");
-    assert.deepEqual(outNewline, [
-      "docs/Architecture & Design",
-      "docs/Guides & Playbooks/TEAM_PLAYBOOK.md",
-    ]);
-
-    // Valid comma-separated paths with spaces and '&'
-    const outComma = execFileSync("bash", [scriptPath], {
-      env: {
-        PATH: process.env.PATH,
-        TEST_WS: tmp,
-        RAW_TARGETS: "docs/Architecture & Design, docs/guide.md",
+      {
+        label: "ci-governance-generic.yml",
+        run: govMermaid.run,
+        scriptVar: "MERMAID_SCRIPT",
+        targetsVar: "MERMAID_TARGETS",
       },
-      encoding: "utf8",
-    })
-      .trim()
-      .split("\n");
-    assert.deepEqual(outComma, ["docs/Architecture & Design", "docs/guide.md"]);
-
-    // Malicious, empty, traversal, and intermediate symlink entries must fail closed with exit 2
-    const badInputs = [
-      " , ",
-      "../etc/passwd",
-      "/etc/passwd",
-      "--flag",
-      "docs/$(whoami)",
-      "docs/`id`",
-      "docs/a;rm -rf /",
-      "docs/a|cat",
-      "linked_dir/escape.md",
     ];
-    for (const bad of badInputs) {
-      let failedCode = 0;
-      try {
-        execFileSync("bash", [scriptPath], {
-          env: { PATH: process.env.PATH, TEST_WS: tmp, RAW_TARGETS: bad },
-          stdio: ["ignore", "pipe", "pipe"],
+
+    for (const c of cases) {
+      const execCase = (scriptPath, targets) =>
+        runBashScript(c.run, {
+          cwd: tmp,
+          env: {
+            GITHUB_WORKSPACE: tmp,
+            [c.scriptVar]: scriptPath,
+            [c.targetsVar]: targets,
+          },
         });
-      } catch (err) {
-        failedCode = err.status ?? 1;
+
+      const rNewline = execCase(
+        "tools/echo-args.mjs",
+        "docs/Architecture & Design\ndocs/Guides & Playbooks/TEAM_PLAYBOOK.md\n"
+      );
+      assert.equal(rNewline.status, 0, `${c.label} newline failed: ${rNewline.stderr}`);
+      assert.deepEqual(JSON.parse(rNewline.stdout.trim()), [
+        "--root",
+        realTmp,
+        "--",
+        "docs/Architecture & Design",
+        "docs/Guides & Playbooks/TEAM_PLAYBOOK.md",
+      ]);
+
+      const rComma = execCase("tools/echo-args.mjs", "docs/Architecture & Design, docs/guide.md");
+      assert.equal(rComma.status, 0, `${c.label} comma failed: ${rComma.stderr}`);
+      assert.deepEqual(JSON.parse(rComma.stdout.trim()), [
+        "--root",
+        realTmp,
+        "--",
+        "docs/Architecture & Design",
+        "docs/guide.md",
+      ]);
+
+      const badTargets = [
+        " , ",
+        "../etc/passwd",
+        "/etc/passwd",
+        "--flag",
+        "docs/$(whoami)",
+        "docs/`id`",
+        "docs/a;rm -rf /",
+        "docs/a|cat",
+        "linked_dir/escape.md",
+      ];
+      for (const bad of badTargets) {
+        const rBad = execCase("tools/echo-args.mjs", bad);
+        assert.equal(rBad.status, 2, `${c.label} expected exit 2 for unsafe target: ${bad}`);
       }
-      assert.equal(failedCode, 2, `expected exit 2 for unsafe/empty path: ${bad}`);
+
+      const rSymScript = execCase("linked_dir/evil-linter.mjs", "docs/guide.md");
+      assert.equal(rSymScript.status, 2, `${c.label} expected exit 2 for symlinked linter script`);
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -260,39 +243,78 @@ test("safe path parser & confinement helper handle spaces/'&' and block intermed
   }
 });
 
-test("YAML workflow files parse cleanly with python3 PyYAML (safe_load)", (t) => {
+test("YAML workflow files parse cleanly with strict YAML parser (zero silent skip)", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-yaml-"));
-  const checker = path.join(tmp, "check_yaml.py");
+  const pyChecker = path.join(tmp, "check_yaml.py");
+  const rbChecker = path.join(tmp, "check_yaml.rb");
   try {
     fs.writeFileSync(
-      checker,
+      pyChecker,
       [
         "import glob, sys",
         "try:",
         "    import yaml",
         "except ImportError:",
         "    print('PYYAML_UNAVAILABLE')",
-        "    sys.exit(0)",
+        "    sys.exit(3)",
         "paths = sorted(glob.glob(sys.argv[1] + '/*.yml'))",
         "assert len(paths) == 4, f'expected 4 workflows, got {len(paths)}'",
-        "for path in paths:",
-        "    with open(path, 'r', encoding='utf-8') as f:",
+        "for p in paths:",
+        "    with open(p, 'r', encoding='utf-8') as f:",
         "        doc = yaml.safe_load(f)",
-        "    assert isinstance(doc, dict), f'not a mapping: {path}'",
-        "    assert 'jobs' in doc and isinstance(doc['jobs'], dict), f'missing jobs: {path}'",
-        "    print('YAML_OK:' + path)",
+        "    assert isinstance(doc, dict), f'not a mapping: {p}'",
+        "    on_val = doc.get('on', doc.get(True))",
+        "    assert isinstance(on_val, dict) and 'workflow_call' in on_val, f'missing workflow_call: {p}'",
+        "    assert doc.get('permissions') == {'contents': 'read'}, f'bad permissions: {p}'",
+        "    assert 'jobs' in doc and isinstance(doc['jobs'], dict) and len(doc['jobs']) >= 1, f'missing jobs: {p}'",
+        "    print('YAML_OK:' + p)",
       ].join("\n")
     );
-    const out = execFileSync("python3", ["-I", checker, WORKFLOWS_DIR], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    if (out.includes("PYYAML_UNAVAILABLE")) {
-      t.skip("PyYAML not installed in host python3");
-      return;
+    fs.writeFileSync(
+      rbChecker,
+      [
+        "require 'yaml'",
+        "paths = Dir.glob(File.join(ARGV[0], '*.yml')).sort",
+        "raise \"expected 4 workflows, got #{paths.length}\" unless paths.length == 4",
+        "paths.each do |p|",
+        "  doc = YAML.safe_load(File.read(p), aliases: false)",
+        "  raise \"not a mapping: #{p}\" unless doc.is_a?(Hash)",
+        "  on_val = doc['on'] || doc[true]",
+        "  raise \"missing workflow_call: #{p}\" unless on_val.is_a?(Hash) && on_val.key?('workflow_call')",
+        "  raise \"bad permissions: #{p}\" unless doc['permissions'] == { 'contents' => 'read' }",
+        "  raise \"missing jobs: #{p}\" unless doc['jobs'].is_a?(Hash) && !doc['jobs'].empty?",
+        "  puts 'YAML_OK:' + p",
+        "end",
+      ].join("\n")
+    );
+
+    let out = "";
+    let parsedWith = "";
+    try {
+      out = execFileSync("python3", ["-I", pyChecker, WORKFLOWS_DIR], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      parsedWith = "python3-PyYAML";
+    } catch (pyErr) {
+      if (pyErr.status === 3 || pyErr.code === "ENOENT") {
+        try {
+          out = execFileSync("ruby", [rbChecker, WORKFLOWS_DIR], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          parsedWith = "ruby-YAML";
+        } catch (rbErr) {
+          assert.fail(
+            `Strict YAML validation failed (no python3 PyYAML or ruby YAML available; silent skip forbidden): ${rbErr.message}`
+          );
+        }
+      } else {
+        assert.fail(`PyYAML rejected workflow YAML: ${String(pyErr.stderr || pyErr.message)}`);
+      }
     }
     const okCount = out.split(/\r?\n/).filter((l) => l.startsWith("YAML_OK:")).length;
-    assert.equal(okCount, 4, `expected 4 YAML_OK lines, got ${okCount}`);
+    assert.equal(okCount, 4, `expected 4 YAML_OK lines via ${parsedWith}, got ${okCount}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -366,7 +388,7 @@ function extractWorkflowSteps(yamlText) {
         }
         const eind = eline.match(/^(\s*)/)[1].length;
         if (eind <= propIndent) break;
-        const kv = eline.match(/^\s*([A-Z0-9_]+):\s*(.+?)\s*$/);
+        const kv = eline.match(/^\s*([A-Za-z0-9_]+):\s*(.+?)\s*$/);
         if (kv) {
           current.env[kv[1]] = kv[2];
         }
@@ -375,7 +397,7 @@ function extractWorkflowSteps(yamlText) {
       i = j - 1;
       continue;
     }
-    const mRun = line.match(/^(\s*)run:\s*\|[+-]?\s*$/);
+    const mRun = line.match(/^(\s*)run:\s*[|>][+-]?\s*$/);
     if (mRun && mRun[1].length === propIndent) {
       const rawBlock = [];
       let j = i + 1;
@@ -396,6 +418,11 @@ function extractWorkflowSteps(yamlText) {
       const blockIndent = firstNonEmpty ? firstNonEmpty.match(/^(\s*)/)[1].length : propIndent + 2;
       current.run = rawBlock.map((l) => (l.length >= blockIndent ? l.slice(blockIndent) : l)).join("\n") + "\n";
       i = j - 1;
+      continue;
+    }
+    const mRunInline = line.match(/^(\s*)run:\s+(.+?)\s*$/);
+    if (mRunInline && mRunInline[1].length === propIndent) {
+      current.run = `${mRunInline[2]}\n`;
     }
   }
   return steps;
@@ -438,7 +465,7 @@ function parseGithubOutput(filePath) {
   return out;
 }
 
-test("ci-governance-generic.yml and ci-node-fast.yml wire step_summary safely (unique IDs, if: always(), 0 continue-on-error, bash -n)", () => {
+test("workflows wire step_summary safely (unique IDs, if: always(), 0 continue-on-error, bash -n on all run steps)", () => {
   const targets = [
     {
       file: "ci-governance-generic.yml",
@@ -453,7 +480,9 @@ test("ci-governance-generic.yml and ci-node-fast.yml wire step_summary safely (u
         "dual_budget",
         "step_summary",
       ],
-      expectedDualBudgetOutputs: ["files_checked", "max_lines_pct", "max_bytes_pct", "warn_count", "fail_count"],
+      expectedStepOutputs: {
+        dual_budget: ["files_checked", "max_lines_pct", "max_bytes_pct", "warn_count", "fail_count"],
+      },
     },
     {
       file: "ci-node-fast.yml",
@@ -468,7 +497,7 @@ test("ci-governance-generic.yml and ci-node-fast.yml wire step_summary safely (u
         "unit_tests_node",
         "step_summary",
       ],
-      expectedDualBudgetOutputs: [],
+      expectedStepOutputs: {},
     },
   ];
 
@@ -488,6 +517,9 @@ test("ci-governance-generic.yml and ci-node-fast.yml wire step_summary safely (u
     "inputs.lockfiles",
     "inputs.node-test-files",
     "inputs.sbom-out",
+    "inputs.python-requirements",
+    "inputs.npm-audit-dirs",
+    "inputs.trivy-severity",
   ];
 
   for (const spec of targets) {
@@ -505,10 +537,9 @@ test("ci-governance-generic.yml and ci-node-fast.yml wire step_summary safely (u
     assert.ok(summaryStep.run, `${spec.file} step_summary missing run block`);
 
     const priorIds = new Set(ids.slice(0, ids.indexOf("step_summary")));
-    const dualBudgetStep = steps.find((s) => s.id === "dual_budget");
+    const stepsById = new Map(steps.map((s) => [s.id, s]));
 
     for (const [envKey, envVal] of Object.entries(summaryStep.env)) {
-      // Never pass raw string path/script inputs directly into summary env (only boolean comparisons like `!= ''` allowed)
       for (const rawInput of forbiddenRawInputsInSummary) {
         if (envVal.includes(rawInput)) {
           assert.match(
@@ -526,30 +557,36 @@ test("ci-governance-generic.yml and ci-node-fast.yml wire step_summary safely (u
       const mOut = envVal.match(/^\$\{\{\s*steps\.([a-z0-9_-]+)\.outputs\.([a-z0-9_]+)\s*\}\}$/);
       if (mOut) {
         assert.ok(priorIds.has(mOut[1]), `${spec.file} step_summary outputs ref unknown step id: ${mOut[1]}`);
-        assert.equal(mOut[1], "dual_budget");
+        const allowedKeys = spec.expectedStepOutputs[mOut[1]] || [];
+        assert.ok(allowedKeys.includes(mOut[2]), `${spec.file} unexpected ${mOut[1]} output key: ${mOut[2]}`);
+        const srcStep = stepsById.get(mOut[1]);
         assert.ok(
-          spec.expectedDualBudgetOutputs.includes(mOut[2]),
-          `${spec.file} unexpected dual_budget output key: ${mOut[2]}`
-        );
-        assert.ok(
-          dualBudgetStep.run.includes(`printf '${mOut[2]}=%s\\n'`),
-          `${spec.file} dual_budget does not emit output key: ${mOut[2]}`
+          srcStep.run.includes(mOut[2]),
+          `${spec.file} ${mOut[1]} does not emit output key: ${mOut[2]}`
         );
       }
     }
+  }
 
-    // Validate bash syntax (-n) of extracted step_summary (and dual_budget when present)
-    const scriptsToCheck = [summaryStep, ...(dualBudgetStep ? [dualBudgetStep] : [])];
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-bashn-"));
-    try {
-      for (const s of scriptsToCheck) {
-        const p = path.join(tmp, `${s.id}.sh`);
-        fs.writeFileSync(p, s.run, { mode: 0o700 });
+  // Validate bash -n syntax on ALL run: steps across ALL 4 workflows (anti-false-green)
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-bashn-"));
+  try {
+    for (const wf of EXPECTED_WORKFLOWS) {
+      const content = fs.readFileSync(path.join(WORKFLOWS_DIR, wf), "utf8");
+      assert.ok(!/^\s*continue-on-error\s*:/m.test(content), `${wf} must not use continue-on-error`);
+      const steps = extractWorkflowSteps(content);
+      let checkedRun = 0;
+      for (let i = 0; i < steps.length; i += 1) {
+        if (!steps[i].run) continue;
+        checkedRun += 1;
+        const p = path.join(tmp, `${wf}-${i}.sh`);
+        fs.writeFileSync(p, steps[i].run, { mode: 0o700 });
         execFileSync("bash", ["-n", p], { stdio: ["ignore", "pipe", "pipe"] });
       }
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      assert.ok(checkedRun >= 1, `${wf} must have at least one bash run: block validated`);
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -698,6 +735,44 @@ test("ci-governance-generic.yml chains real dual_budget -> GITHUB_OUTPUT -> step
     assert.ok(md3.includes("### Governance & Docs-as-Code CI Summary — ❌ FAIL"));
     assert.ok(md3.includes("| **Dual Budget** | ❌ FAIL | Max lines: `100%`"));
     assert.ok(md3.includes("exceeded: `1`"));
+
+    // 3b. F-17 regression: 151 lines WITHOUT trailing newline MUST fail (wc -l off-by-1 used to return 150)
+    const noNlDir = path.join(tmp, "no-nl-core");
+    fs.mkdirSync(noNlDir, { recursive: true });
+    fs.writeFileSync(path.join(noNlDir, "exact-150-nonl.md"), "line\n".repeat(149) + "line");
+    fs.writeFileSync(path.join(noNlDir, "empty.md"), "");
+    fs.writeFileSync(path.join(noNlDir, "single-nonl.md"), "hello");
+    const dbNoNlPass = runBashScript(dualBudgetRun, {
+      cwd: tmp,
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        BUDGET_DIR: "no-nl-core",
+        MAX_LINES: "150",
+        MAX_BYTES: "10000",
+        WARN_PCT: "80",
+      },
+    });
+    assert.equal(dbNoNlPass.status, 0, dbNoNlPass.stderr);
+    assert.ok(dbNoNlPass.stdout.includes("empty.md: 0/150 lines"));
+    assert.ok(dbNoNlPass.stdout.includes("single-nonl.md: 1/150 lines"));
+    assert.ok(dbNoNlPass.stdout.includes("exact-150-nonl.md: 150/150 lines"));
+
+    fs.writeFileSync(path.join(noNlDir, "over-151-nonl.md"), "line\n".repeat(150) + "line");
+    const ghOutNoNl = path.join(tmp, "out-nonl.txt");
+    const dbNoNlFail = runBashScript(dualBudgetRun, {
+      cwd: tmp,
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: ghOutNoNl,
+        BUDGET_DIR: "no-nl-core",
+        MAX_LINES: "150",
+        MAX_BYTES: "10000",
+        WARN_PCT: "80",
+      },
+    });
+    assert.equal(dbNoNlFail.status, 1, "151-line file without trailing newline MUST exceed 150-line budget");
+    assert.ok(dbNoNlFail.stdout.includes("over-151-nonl.md: 151/150 lines"));
+    assert.equal(parseGithubOutput(ghOutNoNl).fail_count, "1");
 
     // 4. Early-exit (0 .md files -> exit 2, no GITHUB_OUTPUT) + pre-gate setup failure
     const emptyDir = path.join(tmp, "empty-core");
@@ -967,7 +1042,7 @@ test("ci-node-fast.yml and security-weekly.yml enforce identical SPDX HARD_VETO_
   }
 });
 
-test("ci-node-fast.yml and security-weekly.yml expose strict-provenance & sbom-out with identical spdx_gate implementation", () => {
+test("ci-node-fast.yml and security-weekly.yml expose strict-provenance (default true) & sbom-out with identical spdx_gate implementation", () => {
   const fastText = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8");
   const weeklyText = fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8");
 
@@ -977,8 +1052,8 @@ test("ci-node-fast.yml and security-weekly.yml expose strict-provenance & sbom-o
   ]) {
     assert.match(
       text,
-      /^\s+strict-provenance:\n(?:.*\n){1,4}\s+type:\s*boolean\n\s+default:\s*false/m,
-      `${label} must declare optional boolean input strict-provenance defaulting to false`
+      /^\s+strict-provenance:\n(?:.*\n){1,4}\s+type:\s*boolean\n\s+default:\s*true/m,
+      `${label} must declare optional boolean input strict-provenance defaulting to true`
     );
     assert.match(
       text,
@@ -988,17 +1063,19 @@ test("ci-node-fast.yml and security-weekly.yml expose strict-provenance & sbom-o
     assert.ok(!text.includes("actions/upload-artifact"), `${label} must not add actions/upload-artifact`);
   }
 
-  const fastSpdx = extractWorkflowSteps(fastText).find((s) => s.id === "spdx_gate");
-  const weeklySpdx = extractWorkflowSteps(weeklyText).find((s) => s.id === "spdx_gate");
+  const fastSteps = extractWorkflowSteps(fastText);
+  const weeklySteps = extractWorkflowSteps(weeklyText);
+  const fastSpdx = fastSteps.find((s) => s.id === "spdx_gate");
+  const weeklySpdx = weeklySteps.find((s) => s.id === "spdx_gate");
   assert.ok(fastSpdx && fastSpdx.run, "ci-node-fast.yml missing spdx_gate run block");
   assert.ok(weeklySpdx && weeklySpdx.run, "security-weekly.yml missing spdx_gate run block");
 
-  for (const [label, step] of [
+  for (const [label, spdx] of [
     ["ci-node-fast.yml", fastSpdx],
     ["security-weekly.yml", weeklySpdx],
   ]) {
-    assert.equal(step.env.STRICT_PROVENANCE, "${{ inputs.strict-provenance }}", `${label} missing STRICT_PROVENANCE env`);
-    assert.equal(step.env.SBOM_OUT, "${{ inputs.sbom-out }}", `${label} missing SBOM_OUT env`);
+    assert.equal(spdx.env.STRICT_PROVENANCE, "${{ inputs.strict-provenance }}", `${label} missing STRICT_PROVENANCE env`);
+    assert.equal(spdx.env.SBOM_OUT, "${{ inputs.sbom-out }}", `${label} missing SBOM_OUT env`);
   }
 
   assert.equal(
@@ -1089,6 +1166,11 @@ test("spdx_gate executes offline: strict-provenance (PASS/FAIL), CycloneDX 1.5 s
         },
       });
 
+    writeLock("package.json", { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] });
+    fs.mkdirSync(path.join(tmp, "packages", "local-lib"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "packages", "unlicensed-local"), { recursive: true });
+    writeLock("packages/local-lib/package.json", { name: "@acme/local-lib", version: "0.1.0", license: "MIT" });
+    writeLock("packages/unlicensed-local/package.json", { name: "@acme/unlicensed-local", version: "0.1.0", private: true });
     writeLock("package-lock.json", validLockfile);
 
     // 1. strict-provenance: true PASS + CycloneDX 1.5 SBOM + 0600 + determinism + $GITHUB_STEP_SUMMARY (both workflows)
@@ -1151,7 +1233,8 @@ test("spdx_gate executes offline: strict-provenance (PASS/FAIL), CycloneDX 1.5 s
     assert.equal(sbomRaw2, sbomRaw1, "CycloneDX 1.5 SBOM must be deterministic across runs and workflows");
     assert.ok(fs.readFileSync(sumWeekly, "utf8").includes(`\`${actualSha}\``));
 
-    // 2. Retrocompatibility: strict-provenance: false allows lockfile without resolved/integrity
+    // 2. Retrocompatibility: strict-provenance: false allows missing resolved/integrity,
+    //    but ALWAYS rejects malformed present resolved/integrity + strict Base64 SRI round-trip + default true
     const legacyLock = {
       name: "legacy-app",
       version: "1.0.0",
@@ -1167,6 +1250,233 @@ test("spdx_gate executes offline: strict-provenance (PASS/FAIL), CycloneDX 1.5 s
       STRICT_PROVENANCE: "false",
     });
     assert.equal(rLegacy.status, 0, rLegacy.stderr);
+
+    // Default when STRICT_PROVENANCE is empty/omitted MUST be fail-closed true
+    const rDefaultStrict = runSpdx(fastSpdxRun, {
+      LOCKFILES: "legacy-lock.json",
+      STRICT_PROVENANCE: "",
+    });
+    assert.equal(rDefaultStrict.status, 1, "Empty STRICT_PROVENANCE must default to strict fail-closed true");
+    assert.ok(rDefaultStrict.stderr.includes("missing_resolved_url"));
+
+    // Even with STRICT_PROVENANCE: "false", present malformed resolved or integrity MUST fail
+    const alwaysValidatedCases = [
+      {
+        name: "bad-url-under-false",
+        pkg: { version: "1.0.0", license: "MIT", resolved: "https://evil.example.com/pkg/-/pkg-1.0.0.tgz" },
+        reason: "invalid_resolved_url",
+      },
+      {
+        name: "dotdot-url-under-false",
+        pkg: { version: "1.0.0", license: "MIT", resolved: "https://registry.npmjs.org/foo/../bar.tgz" },
+        reason: "invalid_resolved_url",
+      },
+      {
+        name: "empty-query-url-under-false",
+        pkg: { version: "1.0.0", license: "MIT", resolved: "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz?" },
+        reason: "invalid_resolved_url",
+      },
+      {
+        name: "empty-hash-url-under-false",
+        pkg: { version: "1.0.0", license: "MIT", resolved: "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz#" },
+        reason: "invalid_resolved_url",
+      },
+      {
+        name: "null-resolved-under-false",
+        pkg: { version: "1.0.0", license: "MIT", resolved: null },
+        reason: "invalid_resolved_url",
+      },
+      {
+        name: "noncanonical-b64-sha256",
+        pkg: { version: "1.0.0", license: "MIT", integrity: `sha256-${"A".repeat(42)}B=` },
+        reason: "invalid_integrity_sri",
+      },
+      {
+        name: "noncanonical-b64-sha512",
+        pkg: { version: "1.0.0", license: "MIT", integrity: `sha512-${"A".repeat(85)}B==` },
+        reason: "invalid_integrity_sri",
+      },
+      {
+        name: "sha384-with-pad",
+        pkg: { version: "1.0.0", license: "MIT", integrity: `sha384-${"A".repeat(63)}=` },
+        reason: "invalid_integrity_sri",
+      },
+      {
+        name: "sri-newline-injection",
+        pkg: { version: "1.0.0", license: "MIT", integrity: `${sri256("a")}\n${sri256("b")}` },
+        reason: "invalid_integrity_sri",
+      },
+    ];
+    for (const tc of alwaysValidatedCases) {
+      const lockName = `always-${tc.name}.json`;
+      writeLock(lockName, {
+        name: "legacy-app",
+        version: "1.0.0",
+        lockfileVersion: 3,
+        packages: { "": { name: "legacy-app", version: "1.0.0" }, "node_modules/pkg": tc.pkg },
+      });
+      const res = runSpdx(fastSpdxRun, { LOCKFILES: lockName, STRICT_PROVENANCE: "false" });
+      assert.equal(res.status, 1, `Expected exit 1 under strict-provenance=false for ${tc.name}`);
+      assert.ok(res.stderr.includes(tc.reason), `Expected ${tc.reason} for ${tc.name}: ${res.stderr}`);
+    }
+
+    // 2b. Workspace spoofing hardening (external/ghost/GPL-on-disk/symlink/prod->dev/corrupt workspaces MUST fail)
+    fs.mkdirSync(path.join(tmp, "packages", "gpl-local"), { recursive: true });
+    writeLock("packages/gpl-local/package.json", { name: "@acme/gpl-local", version: "0.1.0", license: "GPL-3.0-only" });
+    fs.mkdirSync(path.join(tmp, "packages", "dev-mpl"), { recursive: true });
+    writeLock("packages/dev-mpl/package.json", { name: "@acme/dev-mpl", version: "0.1.0", license: "MPL-2.0" });
+    fs.mkdirSync(path.join(tmp, "packages", "badjson-local"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "packages", "badjson-local", "package.json"), "{invalid json");
+    fs.symlinkSync(outside, path.join(tmp, "packages", "sym-local"));
+    fs.writeFileSync(path.join(outside, "package.json"), JSON.stringify({ name: "@acme/sym-local", version: "0.1.0" }));
+
+    const wsSpoofCases = [
+      {
+        name: "ghost-workspace-not-on-disk",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/ghost": { version: "1.0.0" },
+        },
+        reasons: ["missing_workspace_manifest"],
+      },
+      {
+        name: "gpl-on-disk-stripped-in-lock",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/gpl-local": { name: "@acme/gpl-local", version: "0.1.0" },
+        },
+        reasons: ["hard_veto:GPL-3.0-only"],
+      },
+      {
+        name: "gpl-on-disk-overwritten-mit-in-lock",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/gpl-local": { name: "@acme/gpl-local", version: "0.1.0", license: "MIT" },
+        },
+        reasons: ["hard_veto:GPL-3.0-only"],
+      },
+      {
+        name: "gpl-on-disk-spoofed-with-valid-resolved-and-sri",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/gpl-local": {
+            name: "@acme/gpl-local",
+            version: "0.1.0",
+            license: "MIT",
+            resolved: "https://registry.npmjs.org/alpha/-/alpha-1.2.3.tgz",
+            integrity: sri512("alpha@1.2.3"),
+          },
+        },
+        reasons: ["unexpected_workspace_metadata", "hard_veto:GPL-3.0-only"],
+      },
+      {
+        name: "gpl-on-disk-name-mismatch-under-strict-false",
+        strict: "false",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/gpl-local": { name: "@acme/spoofed", version: "0.1.0", license: "MIT" },
+        },
+        reasons: ["workspace_name_mismatch", "hard_veto:GPL-3.0-only"],
+      },
+      {
+        name: "workspace-with-external-resolved",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/unlicensed-local": { version: "0.1.0", resolved: "https://evil.example/x.tgz" },
+        },
+        reasons: ["unexpected_workspace_metadata", "invalid_resolved_url"],
+      },
+      {
+        name: "ghost-link-target",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "node_modules/sneaky": { resolved: "packages/ghost", link: true, license: "MIT" },
+        },
+        reasons: ["invalid_resolved_url"],
+      },
+      {
+        name: "prod-link-to-dev-workspace-downgrade",
+        allowDev: "MPL-2.0",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/dev-mpl": { name: "@acme/dev-mpl", version: "0.1.0", dev: true, license: "MPL-2.0" },
+          "node_modules/@acme/dev-mpl": { resolved: "packages/dev-mpl", link: true },
+        },
+        reasons: ["invalid_resolved_url"],
+      },
+      {
+        name: "symlink-workspace-dir-even-with-mit-and-strict-false",
+        strict: "false",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/sym-local": { name: "@acme/sym-local", version: "0.1.0", license: "MIT" },
+        },
+        reasons: ["invalid_workspace_manifest"],
+      },
+      {
+        name: "corrupt-workspace-json-even-with-mit-and-strict-false",
+        strict: "false",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/badjson-local": { name: "@acme/badjson-local", version: "0.1.0", license: "MIT" },
+        },
+        reasons: ["invalid_workspace_manifest"],
+      },
+      {
+        name: "invalid-empty-lock-license-with-valid-disk-mit",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["packages/*"] },
+          "packages/local-lib": { name: "@acme/local-lib", version: "0.1.0", license: "" },
+        },
+        reasons: ["missing_license"],
+      },
+      {
+        name: "undeclared-in-disk-root-package-json",
+        pkgs: {
+          "": { name: "example-app", version: "1.0.0", workspaces: ["vendor/*"] },
+          "vendor/fake": { version: "1.0.0" },
+        },
+        reasons: ["missing_license"],
+      },
+    ];
+    for (const tc of wsSpoofCases) {
+      const lockName = `ws-${tc.name}.json`;
+      writeLock(lockName, { name: "example-app", version: "1.0.0", lockfileVersion: 3, packages: tc.pkgs });
+      const res = runSpdx(fastSpdxRun, {
+        LOCKFILES: lockName,
+        STRICT_PROVENANCE: tc.strict ?? "true",
+        ALLOW_DEV_EXTRA: tc.allowDev ?? "",
+      });
+      assert.equal(res.status, 1, `Expected workspace spoof ${tc.name} to fail with exit 1`);
+      for (const expectedReason of tc.reasons) {
+        assert.ok(res.stderr.includes(expectedReason), `Expected ${expectedReason} for ${tc.name}: ${res.stderr}`);
+      }
+    }
+
+    // 2c. CycloneDX 1.5 encodes SPDX '+' legacy suffix as expression, not license.id
+    writeLock("plus-spdx.json", {
+      name: "plus-app",
+      version: "1.0.0",
+      lockfileVersion: 3,
+      packages: {
+        "": { name: "plus-app", version: "1.0.0" },
+        "node_modules/plus-pkg": {
+          version: "1.0.0",
+          license: "Apache-2.0+",
+          resolved: "https://registry.npmjs.org/plus-pkg/-/plus-pkg-1.0.0.tgz",
+          integrity: sri512("plus-pkg@1.0.0"),
+        },
+      },
+    });
+    const rPlus = runSpdx(fastSpdxRun, {
+      LOCKFILES: "plus-spdx.json",
+      ALLOW_PROD_EXTRA: "Apache-2.0+",
+      STRICT_PROVENANCE: "true",
+      SBOM_OUT: "reports/plus.cdx.json",
+    });
+    assert.equal(rPlus.status, 0, rPlus.stderr);
+    const plusCdx = JSON.parse(fs.readFileSync(path.join(tmp, "reports", "plus.cdx.json"), "utf8"));
+    assert.deepEqual(plusCdx.components[0].licenses, [{ expression: "Apache-2.0+" }]);
 
     // 3. strict-provenance: true FAIL cases (non-npmjs URL, invalid SRI, missing SRI/URL, unverified bundle)
     const provenanceFailCases = [
@@ -1312,6 +1622,134 @@ test("spdx_gate executes offline: strict-provenance (PASS/FAIL), CycloneDX 1.5 s
     });
     assert.equal(rBadSummary.status, 2);
     assert.equal(fs.readFileSync(extTarget, "utf8"), "DO_NOT_TOUCH\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("security-weekly.yml and ci-node-full.yml preserve blocking Trivy gate, SHA-256 pin, and unfixed CVE summary visibility", () => {
+  const weeklySteps = extractWorkflowSteps(fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8"));
+  const fullSteps = extractWorkflowSteps(fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-full.yml"), "utf8"));
+  const weeklyTrivy = weeklySteps.find((s) => s.id === "trivy_scan");
+  const fullTrivy = fullSteps.find((s) => s.id === "trivy_scan");
+  assert.ok(weeklyTrivy && weeklyTrivy.run, "security-weekly.yml missing trivy_scan");
+  assert.ok(fullTrivy && fullTrivy.run, "ci-node-full.yml missing trivy_scan");
+  assert.equal(weeklyTrivy.run, fullTrivy.run, "security-weekly.yml and ci-node-full.yml trivy_scan scripts must match");
+
+  const run = weeklyTrivy.run;
+  assert.ok(run.includes('--scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 1 --ignore-unfixed .'));
+  assert.ok(run.includes('--scanners vuln --severity "HIGH,CRITICAL" --exit-code 0 --format json --output "${UNFIXED_REPORT}" .'));
+  assert.ok(run.includes("Trivy Unfixed Vulnerabilities Visibility (Informational)"));
+  assert.ok(run.includes('[ -L "${GITHUB_STEP_SUMMARY}" ]'));
+  assert.ok(run.includes('exit "${TRIVY_GATE_RC}"'));
+
+  // Execute real post-download trivy_scan logic offline with a synthetic stub trivy binary
+  const marker = '"${TMP_DIR}/trivy" --version\n';
+  const splitIdx = run.indexOf(marker);
+  assert.ok(splitIdx > 0, "Expected trivy --version marker in trivy_scan");
+  const preHeader = run.slice(0, run.indexOf('TMP_DIR="$(mktemp -d)"'));
+  const postDownload = run.slice(splitIdx + marker.length);
+  const harnessScript = `${preHeader}TMP_DIR="${"${STUB_TMP_DIR}"}"\n${postDownload}`;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-trivy-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-trivy-out-"));
+  try {
+    const stubBin = path.join(tmp, "trivy");
+    fs.writeFileSync(
+      stubBin,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'if [[ "$*" == *"--ignore-unfixed"* ]]; then',
+        '  exit "${STUB_GATE_RC:-0}"',
+        "fi",
+        'if [ "${STUB_INFO_RC:-0}" -ne 0 ]; then',
+        '  exit "${STUB_INFO_RC}"',
+        "fi",
+        'out=""',
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "--output" ]; then out="$2"; shift 2; else shift; fi',
+        "done",
+        'cp "${STUB_JSON}" "${out}"',
+        "exit 0",
+      ].join("\n") + "\n",
+      { mode: 0o700 }
+    );
+
+    const runTrivyStub = (overrides = {}) =>
+      runBashScript(harnessScript, {
+        cwd: tmp,
+        env: {
+          STUB_TMP_DIR: tmp,
+          TRIVY_SHA256,
+          TRIVY_SEVERITY: "HIGH,CRITICAL",
+          STUB_GATE_RC: "0",
+          STUB_INFO_RC: "0",
+          ...overrides,
+        },
+      });
+
+    // 1. gate=0, info=0 with 1 CRITICAL unfixed, 2 HIGH unfixed, 1 HIGH fixed, 1 MEDIUM unfixed -> 3 total (1 CRIT, 2 HIGH)
+    const sample = path.join(tmp, "sample.json");
+    fs.writeFileSync(
+      sample,
+      JSON.stringify({
+        Results: [
+          {
+            Target: "package-lock.json",
+            Vulnerabilities: [
+              { VulnerabilityID: "CVE-2026-0001", Severity: "CRITICAL", FixedVersion: "" },
+              { VulnerabilityID: "CVE-2026-0002", Severity: "HIGH" },
+              { VulnerabilityID: "CVE-2026-0003", Severity: "HIGH", FixedVersion: null },
+              { VulnerabilityID: "CVE-2026-0004", Severity: "HIGH", FixedVersion: "1.2.3" },
+              { VulnerabilityID: "CVE-2026-0005", Severity: "MEDIUM", FixedVersion: "" },
+            ],
+          },
+        ],
+      })
+    );
+    const sumPass = path.join(tmp, "sum-pass.md");
+    const rPass = runTrivyStub({ STUB_JSON: sample, GITHUB_STEP_SUMMARY: sumPass });
+    assert.equal(rPass.status, 0, rPass.stderr);
+    const mdPass = fs.readFileSync(sumPass, "utf8");
+    assert.ok(mdPass.includes("| **Unfixed `CRITICAL`** | `1` |"));
+    assert.ok(mdPass.includes("| **Unfixed `HIGH`** | `2` |"));
+    assert.ok(mdPass.includes("| **Unfixed Total (`HIGH,CRITICAL`)** | `3` | Blocking gate (`HIGH,CRITICAL`): `PASS` |"));
+
+    // 2. gate=1, info=0 -> preserves exit 1 AND still writes unfixed summary
+    const sumFail = path.join(tmp, "sum-fail.md");
+    const rFail = runTrivyStub({ STUB_JSON: sample, STUB_GATE_RC: "1", GITHUB_STEP_SUMMARY: sumFail });
+    assert.equal(rFail.status, 1);
+    assert.ok(fs.readFileSync(sumFail, "utf8").includes("Blocking gate (`HIGH,CRITICAL`): `FAIL (exit 1)`"));
+
+    // 3. gate=0, info=1 -> exit 0, emits warning, writes N/A
+    const sumInfoFail = path.join(tmp, "sum-info-fail.md");
+    const rInfoFail = runTrivyStub({ STUB_JSON: sample, STUB_INFO_RC: "1", GITHUB_STEP_SUMMARY: sumInfoFail });
+    assert.equal(rInfoFail.status, 0);
+    assert.match(rInfoFail.stdout, /::warning::Trivy informational unfixed scan failed/);
+    assert.ok(fs.readFileSync(sumInfoFail, "utf8").includes("| **Unfixed Total (`HIGH,CRITICAL`)** | `N/A` |"));
+
+    // 4. Empty/null JSON structures -> 0 0 0 cleanly
+    for (const [idx, body] of ["{}", '{"Results":null}', '{"Results":[]}', '{"Results":[{"Vulnerabilities":null}]}'].entries()) {
+      const p = path.join(tmp, `empty-${idx}.json`);
+      const s = path.join(tmp, `sum-empty-${idx}.md`);
+      fs.writeFileSync(p, body);
+      const rE = runTrivyStub({ STUB_JSON: p, GITHUB_STEP_SUMMARY: s });
+      assert.equal(rE.status, 0, rE.stderr);
+      assert.ok(fs.readFileSync(s, "utf8").includes("| **Unfixed Total (`HIGH,CRITICAL`)** | `0` |"));
+    }
+
+    // 5. Invalid TRIVY_SEVERITY -> exit 2
+    assert.equal(runTrivyStub({ STUB_JSON: sample, TRIVY_SEVERITY: "HIGH;rm -rf /" }).status, 2);
+
+    // 6. Symlink GITHUB_STEP_SUMMARY -> fail-closed exit 2 (external sentinel untouched)
+    const extTarget = path.join(outside, "trivy-sentinel.txt");
+    fs.writeFileSync(extTarget, "INTACT\n");
+    const symSummary = path.join(tmp, "sym-trivy-sum.md");
+    fs.symlinkSync(extTarget, symSummary);
+    assert.equal(runTrivyStub({ STUB_JSON: sample, GITHUB_STEP_SUMMARY: symSummary }).status, 2);
+    assert.equal(fs.readFileSync(extTarget, "utf8"), "INTACT\n");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });

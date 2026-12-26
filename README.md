@@ -26,18 +26,18 @@ flowchart LR
 
 | Workflow | Trigger | Target SLO | Primary Scope |
 | :--- | :---: | :---: | :--- |
-| [`.github/workflows/ci-node-fast.yml`](./.github/workflows/ci-node-fast.yml) | `workflow_call` | `< 90 s` (`< 30 s` docs) | `Gitleaks` secret scan, hardened lockfile SPDX/provenance gate + optional CycloneDX 1.5 SBOM, fast unit or zero-install `node --test`, Mermaid lint, and `$GITHUB_STEP_SUMMARY`. |
+| [`.github/workflows/ci-node-fast.yml`](./.github/workflows/ci-node-fast.yml) | `workflow_call` | `< 90 s` (`< 30 s` docs) | `Gitleaks` secret scan, hardened lockfile SPDX/provenance gate + optional CycloneDX 1.5 SBOM, optional fail-closed `python-requirements` gate, fast unit or zero-install `node --test`, Mermaid lint, and `$GITHUB_STEP_SUMMARY`. |
 | [`.github/workflows/ci-node-full.yml`](./.github/workflows/ci-node-full.yml) | `workflow_call` | Ready PR / `main` | `npm ci --ignore-scripts`, validated build scripts, optional cached Playwright E2E, and `Trivy fs` vulnerability/secret scan. |
 | [`.github/workflows/ci-governance-generic.yml`](./.github/workflows/ci-governance-generic.yml) | `workflow_call` | `< 45 s` (`timeout 10m`) | Repo-agnostic Docs-as-Code CI: `Gitleaks`, optional `node --test` dir, eval harness, registry drift check, Mermaid lint, Markdown Dual Budget (`lines` & `bytes`), and `$GITHUB_STEP_SUMMARY`. |
-| [`.github/workflows/security-weekly.yml`](./.github/workflows/security-weekly.yml) | `workflow_call` | `<= 10 m` (`< 1%` quota) | Full-history `Gitleaks`, `Trivy fs`, optional lockfile SPDX + `strict-provenance` + CycloneDX 1.5 SBOM re-audit, and optional production `npm audit`. |
+| [`.github/workflows/security-weekly.yml`](./.github/workflows/security-weekly.yml) | `workflow_call` | `<= 10 m` (`< 1%` quota) | Full-history `Gitleaks`, `Trivy fs`, optional lockfile SPDX + `strict-provenance` + CycloneDX 1.5 SBOM re-audit, optional `python-requirements` gate, optional production `npm audit`, and `$GITHUB_STEP_SUMMARY`. |
 
 <details>
 <summary>Detailed security & execution capabilities per workflow</summary>
 
-- **`ci-node-fast.yml`:** `gitleaks` CLI `v8.30.1` (SHA-256 verified, `mktemp`/`--no-same-owner`, `--verbose --redact`); optional Mermaid lint (supports spaces & `&` via comma/newline-separated targets); hardened lockfile SPDX gate (`prod`/`dev` split, scoped `SPDX_ID:package_name` exceptions, copyleft hard veto, `strict-provenance: true` default with always-on validation of present `resolved`/`integrity`, optional deterministic CycloneDX 1.5 JSON `sbom-out`); optional `install-deps: false` + `node-test-files` (zero `npm ci` for self-contained Node tests) or `npm ci --ignore-scripts` + fast unit script; deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`).
+- **`ci-node-fast.yml`:** `gitleaks` CLI `v8.30.1` (SHA-256 verified, `mktemp`/`--no-same-owner`, `--verbose --redact`); optional Mermaid lint (supports spaces & `&` via comma/newline-separated targets); hardened lockfile SPDX gate (`prod`/`dev` split, scoped `SPDX_ID:package_name` exceptions, copyleft hard veto, `strict-provenance: true` default with always-on validation of present `resolved`/`integrity`, optional deterministic CycloneDX 1.5 JSON `sbom-out`); optional fail-closed `python-requirements` (`==` + `--hash=sha256:`); optional `install-deps: false` + `node-test-files` (zero `npm ci` for self-contained Node tests) or `npm ci --ignore-scripts` + fast unit script; deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`).
 - **`ci-node-full.yml`:** `npm ci --ignore-scripts` (default `true`), validated build scripts, optional cached Playwright E2E, and `Trivy fs` `v0.77.0` vulnerability/secret scan (CLI binary verified by SHA-256 in isolated `mktemp` dir, blocking `--ignore-unfixed` gate + informational unfixed `HIGH`/`CRITICAL` visibility table in `$GITHUB_STEP_SUMMARY`).
 - **`ci-governance-generic.yml`:** `gitleaks` CLI `v8.30.1` (SHA-256), optional `node --test` directory, eval harness runner, docs/registry drift check, Mermaid lint (spaces & `&` supported), Markdown Dual Budget (exact line count via `awk` & bytes, warn `>= 80%`, fail `> 100%`), and deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`).
-- **`security-weekly.yml`:** Scheduled weekly security hygiene (`Gitleaks v8.30.1` full history + `Trivy fs v0.77.0` blocking `--ignore-unfixed` + unfixed `HIGH`/`CRITICAL` summary + optional SPDX lockfile re-audit with `strict-provenance: true` default and CycloneDX 1.5 `sbom-out`, plus optional production `npm audit`).
+- **`security-weekly.yml`:** Scheduled weekly security hygiene (`Gitleaks v8.30.1` full history + `Trivy fs v0.77.0` blocking `--ignore-unfixed` + unfixed `HIGH`/`CRITICAL` summary + optional SPDX lockfile re-audit with `strict-provenance: true` default and CycloneDX 1.5 `sbom-out`, optional `python-requirements` gate, optional production `npm audit`, plus `$GITHUB_STEP_SUMMARY`).
 
 </details>
 
@@ -126,14 +126,15 @@ jobs:
       sbom-out: "reports/weekly-sbom.cdx.json"
 ```
 
-### Supply-Chain Provenance & CycloneDX 1.5 SBOM Inputs
+### Supply-Chain Provenance, Python Requirements & CycloneDX 1.5 SBOM Inputs
 
-Both `ci-node-fast.yml` and `security-weekly.yml` (when `lockfiles` is configured) support these supply-chain inputs without adding extra GitHub Actions or npm dependencies:
+Both `ci-node-fast.yml` and `security-weekly.yml` support these supply-chain inputs without adding extra GitHub Actions or npm dependencies:
 
 | Input | Type | Default | Behavior |
 | :--- | :---: | :---: | :--- |
 | `strict-provenance` | `boolean` | `true` | Fail-closed by default: requires HTTPS `registry.npmjs.org` `.tgz` `resolved` URL (no credentials, query, fragment, or traversal) plus strict canonical Base64 round-trip SRI `integrity` (`sha256` / `sha384` / `sha512`) on every external lockfile entry. Any present `resolved` or `integrity` field is **always** validated even if a caller passes `strict-provenance: false`. Declared local workspaces verified on disk (`package.json`, no symlinks), verified workspace links, and `inBundle` packages with a verified parent remain allowed. |
 | `sbom-out` | `string` | `""` | Optional workspace-relative path to write a deterministic **CycloneDX 1.5 JSON** SBOM when the SPDX audit passes (`0` violations). Enforces workspace confinement (rejects `..`, absolute paths, control/BiDi characters, and symlinks anywhere in the path chain), writes atomically with `0600` permissions, and appends a compact summary row (`specVersion: 1.5`, component count, and file SHA-256) to `$GITHUB_STEP_SUMMARY`. |
+| `python-requirements` | `string` | `""` | Optional comma- or newline-separated workspace-relative `requirements.txt` paths (symlink-confined). Enforces exact `==` pins with at least one `--hash=sha256:<64hex>` per package, blocks dangerous flags (`--extra-index-url`, `--index-url`, `--find-links`, `--trusted-host`, `-e`/`--editable`, `-r`/`-c`) and unpinned URLs/VCS/local paths, and publishes counts in `$GITHUB_STEP_SUMMARY` (`if: always()`). |
 
 ---
 

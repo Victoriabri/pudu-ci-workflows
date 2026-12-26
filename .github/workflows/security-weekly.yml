@@ -11,7 +11,7 @@ on:
   workflow_call:
     inputs:
       node-version:
-        description: "Node.js version to install (when lockfiles SPDX or npm audit is enabled)"
+        description: "Node.js version to install (when lockfiles SPDX, Python requirements, or npm audit is enabled)"
         required: false
         type: string
         default: "22"
@@ -57,6 +57,11 @@ on:
         default: true
       sbom-out:
         description: "Optional repo-relative path to write a deterministic CycloneDX 1.5 JSON SBOM on SPDX PASS (0600 atomic, workspace-confined)"
+        required: false
+        type: string
+        default: ""
+      python-requirements:
+        description: "Optional comma- or newline-separated repo-relative Python requirements.txt paths to audit (fail-closed: exact == pins + --hash=sha256:)"
         required: false
         type: string
         default: ""
@@ -191,9 +196,9 @@ jobs:
           fi
           exit "${TRIVY_GATE_RC}"
 
-      - name: Setup Node.js (when SPDX or npm audit enabled)
+      - name: Setup Node.js (when SPDX, Python requirements, or npm audit enabled)
         id: setup_node
-        if: ${{ inputs.lockfiles != '' || inputs.run-npm-audit }}
+        if: ${{ inputs.lockfiles != '' || inputs.python-requirements != '' || inputs.run-npm-audit }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ inputs.node-version }}
@@ -1235,6 +1240,375 @@ jobs:
           }
           EOF
 
+      - name: Verify Python requirements.txt pins and SHA-256 hashes (fail-closed)
+        id: python_requirements_gate
+        if: ${{ inputs.python-requirements != '' }}
+        env:
+          PYTHON_REQUIREMENTS: ${{ inputs.python-requirements }}
+        run: |
+          set -euo pipefail
+          SAFE_PATH_RE='^[A-Za-z0-9_.][A-Za-z0-9._/& -]*$'
+          WS_REAL="$(realpath -e -- "${GITHUB_WORKSPACE}")"
+          cd "${WS_REAL}"
+          assert_confined_path() {
+            local target="$1"
+            local cur="."
+            local IFS='/'
+            local -a segs=()
+            read -r -a segs <<< "${target}"
+            for seg in "${segs[@]}"; do
+              [ -z "${seg}" ] || [ "${seg}" = "." ] && continue
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in path chain (S6): ${target}"
+                exit 2
+              fi
+            done
+            local resolved
+            resolved="$(realpath -e -- "${target}" 2>/dev/null)" || {
+              echo "::error::Python requirements file does not exist: ${target}"
+              exit 2
+            }
+            if [[ "${resolved}" != "${WS_REAL}/"* ]] || [ ! -f "${resolved}" ]; then
+              echo "::error::Python requirements file must be a regular file inside workspace (S6): ${target}"
+              exit 2
+            fi
+          }
+          REQ_ARR=()
+          while IFS= read -r raw_line; do
+            raw_line="${raw_line%$'\r'}"
+            f="${raw_line#"${raw_line%%[![:space:]]*}"}"
+            f="${f%"${f##*[![:space:]]}"}"
+            [ -z "${f}" ] && continue
+            if [[ "${f}" == /* || "${f}" == -* || "${f}" == *".."* || ! "${f}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Invalid repo-relative python-requirements entry."
+              exit 2
+            fi
+            assert_confined_path "${f}"
+            REQ_ARR+=("${f}")
+          done < <(printf '%s\n' "${PYTHON_REQUIREMENTS}" | tr ',' '\n')
+          if [ "${#REQ_ARR[@]}" -eq 0 ]; then
+            echo "::error::python-requirements must contain at least one valid requirements file."
+            exit 2
+          fi
+          REQ_FILES_NL="$(printf '%s\n' "${REQ_ARR[@]}")"
+          export REQ_FILES_NL
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const MAX_REQ_BYTES = 4 * 1024 * 1024;
+          const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+          const CONTROL_BIDI_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00A0\u1680\u2000-\u200A\u2028\u2029\u202A-\u202E\u202F\u205F\u2066-\u2069\u200E\u200F\u061C\u3000\uFEFF\uFFFD]|\r(?!\n)/;
+          const ENCODING_COOKIE_RE = /coding[:=]\s*([-\w.]+)/i;
+          const HASH_OPT_RE = /^--hash=sha256:[0-9a-f]{64}$/;
+          const PY_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+          const PY_VER_RE = /^[0-9]+(?:![0-9]+)?(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?$/;
+          const MARKER_SAFE_RE = /^[A-Za-z0-9_. "'=!<>()~-]+$/;
+          const FORBIDDEN_FLAGS = [
+            '--extra-index-url', '--index-url', '-i', '--find-links', '-f',
+            '--trusted-host', '--editable', '-e', '--requirement', '-r', '--constraint', '-c',
+          ];
+          const UNPINNED_SOURCE_RE = /(?:^|\s)(?:https?:\/\/|ftp:\/\/|file:\/\/|ssh:\/\/|git\+|hg\+|svn\+|bzr\+|\.\.?\/|\/)|@|\$\{|\$[A-Za-z_]/i;
+
+          function redactS1(s) {
+            return String(s ?? '').replace(/[\x00-\x1f\x7f-\x9f\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g, '');
+          }
+
+          function hasRawBom(buf) {
+            if (buf.length >= 4) {
+              if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0xfe && buf[3] === 0xff) return true;
+              if (buf[0] === 0xff && buf[1] === 0xfe && buf[2] === 0x00 && buf[3] === 0x00) return true;
+            }
+            if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return true;
+            if (buf.length >= 2) {
+              if ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)) return true;
+            }
+            return false;
+          }
+
+          const root = fs.realpathSync(process.env.GITHUB_WORKSPACE || process.cwd());
+          const rawFiles = String(process.env.REQ_FILES_NL || '').split('\n').filter(Boolean);
+          const files = [];
+          const seenCanon = new Set();
+          for (const rel of rawFiles) {
+            const norm = path.relative(root, path.resolve(root, rel));
+            if (!norm || norm === '..' || norm.startsWith('..' + path.sep) || path.isAbsolute(norm)) {
+              console.error(`Requirements file escapes workspace (S6): ${redactS1(rel)}`);
+              process.exit(2);
+            }
+            if (!seenCanon.has(norm)) {
+              seenCanon.add(norm);
+              files.push(norm);
+            }
+          }
+          if (files.length === 0) {
+            console.error('No python-requirements files configured.');
+            process.exit(2);
+          }
+
+          function readRegularReqNoFollow(rel) {
+            const full = path.resolve(root, rel);
+            const relNorm = path.relative(root, full);
+            if (!relNorm || relNorm === '..' || relNorm.startsWith('..' + path.sep) || path.isAbsolute(relNorm)) {
+              throw new Error(`Requirements file escapes workspace (S6): ${rel}`);
+            }
+            let cur = root;
+            for (const seg of relNorm.split(path.sep).filter(Boolean)) {
+              cur = path.join(cur, seg);
+              if (fs.lstatSync(cur).isSymbolicLink()) throw new Error(`Symlink blocked (S6): ${cur}`);
+            }
+            const fd = fs.openSync(full, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+            try {
+              const st = fs.fstatSync(fd);
+              if (!st.isFile()) throw new Error(`Not a regular file: ${rel}`);
+              if (st.size > MAX_REQ_BYTES) throw new Error(`File exceeds ${MAX_REQ_BYTES} bytes cap: ${rel}`);
+              const rawBuf = fs.readFileSync(fd);
+              if (rawBuf.length > MAX_REQ_BYTES) throw new Error(`File exceeds ${MAX_REQ_BYTES} bytes cap: ${rel}`);
+              return rawBuf;
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+
+          function writeOutputs(counts) {
+            const outPath = process.env.GITHUB_OUTPUT || '';
+            if (!outPath) return;
+            if (CONTROL_BIDI_RE.test(outPath)) throw new Error('Unsafe control or BiDi character in GITHUB_OUTPUT (S6)');
+            try {
+              const st = fs.lstatSync(outPath);
+              if (st.isSymbolicLink() || !st.isFile()) throw new Error('GITHUB_OUTPUT must be a regular file (S6)');
+            } catch (err) {
+              if (!err || err.code !== 'ENOENT') throw err;
+            }
+            const fd = fs.openSync(outPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0), 0o600);
+            try {
+              if (!fs.fstatSync(fd).isFile()) throw new Error('GITHUB_OUTPUT fd is not a regular file (S6)');
+              const body = Object.entries(counts).map(([k, v]) => `${k}=${v}\n`).join('');
+              fs.writeSync(fd, body, null, 'utf8');
+            } finally {
+              fs.closeSync(fd);
+            }
+          }
+
+          function matchForbiddenFlag(tok) {
+            const lower = tok.toLowerCase();
+            const base = lower.split('=')[0];
+            return FORBIDDEN_FLAGS.find((f) => base === f || (f.length === 2 && lower.startsWith(f))) || null;
+          }
+
+          const violations = [];
+          let packagesChecked = 0;
+          let hashesChecked = 0;
+
+          for (const rel of files) {
+            let rawBuf;
+            try {
+              rawBuf = readRegularReqNoFollow(rel);
+            } catch (err) {
+              console.error(`Failed to read ${redactS1(rel)}: ${redactS1(err.message)}`);
+              process.exit(2);
+            }
+            if (hasRawBom(rawBuf)) {
+              violations.push({ file: rel, line: 1, reason: 'forbidden_bom' });
+              continue;
+            }
+            let content;
+            try {
+              content = UTF8_DECODER.decode(rawBuf);
+            } catch {
+              violations.push({ file: rel, line: 1, reason: 'invalid_utf8_encoding' });
+              continue;
+            }
+            if (CONTROL_BIDI_RE.test(content)) {
+              violations.push({ file: rel, line: 1, reason: 'unsafe_control_or_bidi_char' });
+              continue;
+            }
+            const rawLines = content.split(/\r?\n/);
+            let badCookieLine = 0;
+            for (let i = 0; i < Math.min(2, rawLines.length); i += 1) {
+              if (rawLines[i].trimStart().startsWith('#') && ENCODING_COOKIE_RE.test(rawLines[i])) {
+                badCookieLine = i + 1;
+                break;
+              }
+            }
+            if (badCookieLine > 0) {
+              violations.push({ file: rel, line: badCookieLine, reason: 'forbidden_encoding_cookie' });
+              continue;
+            }
+            const entries = [];
+            let buf = '';
+            let startLine = 0;
+            let continuing = false;
+            const beforeViolations = violations.length;
+
+            for (let idx = 0; idx < rawLines.length; idx += 1) {
+              const lineNo = idx + 1;
+              const raw = rawLines[idx];
+              const ltrim = raw.trimStart();
+              if (ltrim.startsWith('#')) {
+                if (raw.trimEnd().endsWith('\\')) {
+                  violations.push({ file: rel, line: lineNo, reason: 'ambiguous_comment_continuation' });
+                  continuing = false;
+                  buf = '';
+                } else if (continuing) {
+                  violations.push({ file: rel, line: lineNo, reason: 'comment_inside_continuation' });
+                  continuing = false;
+                  buf = '';
+                }
+                continue;
+              }
+              let noComment = raw;
+              let q = null;
+              for (let i = 0; i < raw.length; i += 1) {
+                const ch = raw[i];
+                if (q) { if (ch === q) q = null; }
+                else if (ch === '"' || ch === "'") q = ch;
+                else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) { noComment = raw.slice(0, i); break; }
+              }
+              const hasInlineComment = noComment.length !== raw.length;
+              if (hasInlineComment && raw.trimEnd().endsWith('\\')) {
+                violations.push({ file: rel, line: lineNo, reason: 'ambiguous_inline_comment_continuation' });
+                continuing = false;
+                buf = '';
+                continue;
+              }
+              if (noComment.trim() === '') {
+                if (continuing) {
+                  violations.push({ file: rel, line: startLine, reason: 'dangling_line_continuation' });
+                  continuing = false;
+                  buf = '';
+                }
+                continue;
+              }
+              if (!hasInlineComment && /\\[ \t]+$/.test(noComment)) {
+                violations.push({ file: rel, line: lineNo, reason: 'ambiguous_trailing_space_continuation' });
+                continuing = false;
+                buf = '';
+                continue;
+              }
+              const trimmedRight = noComment.replace(/[ \t]+$/, '');
+              const endsBackslash = (hasInlineComment ? trimmedRight : noComment).endsWith('\\') && !(hasInlineComment ? trimmedRight : noComment).endsWith('\\\\');
+              if (endsBackslash) {
+                if (hasInlineComment) {
+                  violations.push({ file: rel, line: lineNo, reason: 'ambiguous_inline_comment_continuation' });
+                  continuing = false;
+                  buf = '';
+                  continue;
+                }
+                if (!continuing) startLine = lineNo;
+                buf += noComment.slice(0, -1);
+                continuing = true;
+                continue;
+              }
+              if (!continuing) startLine = lineNo;
+              entries.push({ line: startLine, text: (buf + trimmedRight).trim() });
+              buf = '';
+              continuing = false;
+            }
+            if (continuing) {
+              violations.push({ file: rel, line: startLine, reason: 'dangling_line_continuation' });
+            }
+
+            let filePackages = 0;
+            for (const entry of entries) {
+              const firstTok = entry.text.split(/\s+/)[0] || '';
+              if (firstTok.startsWith('-')) {
+                const badFlag = matchForbiddenFlag(firstTok);
+                violations.push({ file: rel, line: entry.line, reason: badFlag ? `forbidden_flag:${badFlag}` : 'forbidden_option_line' });
+                continue;
+              }
+              let optIdx = -1;
+              let q = null;
+              for (let i = 0; i < entry.text.length; i += 1) {
+                const ch = entry.text[i];
+                if (q) { if (ch === q) q = null; }
+                else if (ch === '"' || ch === "'") q = ch;
+                else if (ch === '-' && i > 0 && entry.text[i - 1] === ' ') { optIdx = i; break; }
+              }
+              if (q !== null) {
+                violations.push({ file: rel, line: entry.line, reason: 'unclosed_quote' });
+                continue;
+              }
+              const specPart = (optIdx >= 0 ? entry.text.slice(0, optIdx) : entry.text).trim();
+              const optsPart = optIdx >= 0 ? entry.text.slice(optIdx).trim() : '';
+
+              if (specPart === '.' || specPart === '..' || UNPINNED_SOURCE_RE.test(specPart) || /\.(?:whl|tar\.gz|tgz|zip|egg)\b/i.test(specPart)) {
+                violations.push({ file: rel, line: entry.line, reason: 'forbidden_unpinned_source' });
+                continue;
+              }
+              const semiParts = specPart.split(';');
+              if (semiParts.length > 2) {
+                violations.push({ file: rel, line: entry.line, reason: 'invalid_env_marker' });
+                continue;
+              }
+              const pkgPart = semiParts[0].trim();
+              if (semiParts.length === 2) {
+                const marker = semiParts[1].trim();
+                if (!marker || !MARKER_SAFE_RE.test(marker) || marker.includes('..') || marker.includes('--') || /(?:^|\s)-/.test(marker)) {
+                  violations.push({ file: rel, line: entry.line, reason: 'invalid_env_marker' });
+                  continue;
+                }
+              }
+              const pinMatch = /^([A-Za-z0-9._-]+)(?:\[([A-Za-z0-9._,-]+)\])?==([A-Za-z0-9.!_-]+)$/.exec(pkgPart);
+              if (
+                !pinMatch ||
+                !PY_NAME_RE.test(pinMatch[1]) ||
+                pinMatch[1].includes('..') ||
+                (pinMatch[2] && !pinMatch[2].split(',').every((e) => PY_NAME_RE.test(e) && !e.includes('..'))) ||
+                !PY_VER_RE.test(pinMatch[3])
+              ) {
+                violations.push({ file: rel, line: entry.line, reason: 'not_exact_pin' });
+                continue;
+              }
+              if (!optsPart) {
+                violations.push({ file: rel, line: entry.line, reason: 'missing_sha256_hash' });
+                continue;
+              }
+              const optTokens = optsPart.split(/ +/);
+              let optsOk = true;
+              for (const tok of optTokens) {
+                if (!HASH_OPT_RE.test(tok)) {
+                  const badFlag = matchForbiddenFlag(tok);
+                  violations.push({ file: rel, line: entry.line, reason: badFlag ? `forbidden_flag:${badFlag}` : 'invalid_hash_or_option' });
+                  optsOk = false;
+                  break;
+                }
+              }
+              if (!optsOk) continue;
+              filePackages += 1;
+              packagesChecked += 1;
+              hashesChecked += optTokens.length;
+            }
+            if (filePackages === 0 && violations.length === beforeViolations) {
+              violations.push({ file: rel, line: 1, reason: 'empty_requirements_file' });
+            }
+          }
+
+          try {
+            writeOutputs({
+              files_checked: files.length,
+              packages_checked: packagesChecked,
+              hashes_checked: hashesChecked,
+              violations_count: violations.length,
+            });
+          } catch (err) {
+            console.error(`Failed to write GITHUB_OUTPUT: ${redactS1(err.message)}`);
+            process.exit(2);
+          }
+
+          console.log(JSON.stringify({
+            python_requirements_files: files.length,
+            packages_checked: packagesChecked,
+            hashes_checked: hashesChecked,
+            violations_count: violations.length,
+          }, null, 2));
+          if (violations.length > 0) {
+            console.error('Python Requirements Policy Violations:', JSON.stringify(violations.slice(0, 30), null, 2));
+            process.exit(1);
+          }
+          EOF
+
       - name: Optional production npm audit
         id: npm_audit
         if: ${{ inputs.run-npm-audit }}
@@ -1293,3 +1667,74 @@ jobs:
           for d in "${AUDIT_DIRS[@]}"; do
             npm --prefix "${d}" audit --omit=dev --audit-level="${NPM_AUDIT_LEVEL}"
           done
+
+      - name: Publish Weekly Security Summary
+        id: step_summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SETUP_NODE_OUTCOME: ${{ steps.setup_node.outcome }}
+          GITLEAKS_OUTCOME: ${{ steps.gitleaks.outcome }}
+          TRIVY_OUTCOME: ${{ steps.trivy_scan.outcome }}
+          SPDX_GATE_OUTCOME: ${{ steps.spdx_gate.outcome }}
+          PYTHON_REQ_OUTCOME: ${{ steps.python_requirements_gate.outcome }}
+          NPM_AUDIT_OUTCOME: ${{ steps.npm_audit.outcome }}
+          RUN_GITLEAKS: ${{ inputs.run-gitleaks }}
+          RUN_TRIVY: ${{ inputs.run-trivy }}
+          HAS_LOCKFILES: ${{ inputs.lockfiles != '' }}
+          HAS_PYTHON_REQ: ${{ inputs.python-requirements != '' }}
+          RUN_NPM_AUDIT: ${{ inputs.run-npm-audit }}
+          PYREQ_FILES_CHECKED: ${{ steps.python_requirements_gate.outputs.files_checked }}
+          PYREQ_PACKAGES_CHECKED: ${{ steps.python_requirements_gate.outputs.packages_checked }}
+          PYREQ_HASHES_CHECKED: ${{ steps.python_requirements_gate.outputs.hashes_checked }}
+          PYREQ_VIOLATIONS_COUNT: ${{ steps.python_requirements_gate.outputs.violations_count }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "::warning::GITHUB_STEP_SUMMARY is not set; skipping summary output."
+            exit 0
+          fi
+          if [ -L "${GITHUB_STEP_SUMMARY}" ] || { [ -e "${GITHUB_STEP_SUMMARY}" ] && [ ! -f "${GITHUB_STEP_SUMMARY}" ]; }; then
+            echo "::error::GITHUB_STEP_SUMMARY must be a regular file (symlink/non-regular blocked, S6)."
+            exit 2
+          fi
+          norm_outcome() { case "${1:-}" in success|failure|cancelled|skipped) printf '%s' "${1}" ;; *) printf 'unknown' ;; esac; }
+          norm_job_status() { case "${1:-}" in success|failure|cancelled) printf '%s' "${1}" ;; *) printf 'unknown' ;; esac; }
+          badge_for() { case "${1:-}" in success) printf '✅ PASS' ;; failure) printf '❌ FAIL' ;; cancelled) printf '⚠️ CANCELLED' ;; skipped) printf '⏭️ SKIPPED' ;; *) printf '⚪ UNKNOWN' ;; esac; }
+          is_nonneg_int() { [[ "${1:-}" =~ ^(0|[1-9][0-9]{0,6})$ ]]; }
+          gate_detail() { if [ "${2:-}" = "skipped" ] && [ "${1:-}" != "true" ]; then printf 'Not configured'; else printf '%s' "${3:-}"; fi; }
+
+          job_st="$(norm_job_status "${JOB_STATUS:-}")"
+          checkout_st="$(norm_outcome "${CHECKOUT_OUTCOME:-}")"
+          setup_node_st="$(norm_outcome "${SETUP_NODE_OUTCOME:-}")"
+          gitleaks_st="$(norm_outcome "${GITLEAKS_OUTCOME:-}")"
+          trivy_st="$(norm_outcome "${TRIVY_OUTCOME:-}")"
+          spdx_st="$(norm_outcome "${SPDX_GATE_OUTCOME:-}")"
+          pyreq_st="$(norm_outcome "${PYTHON_REQ_OUTCOME:-}")"
+          audit_st="$(norm_outcome "${NPM_AUDIT_OUTCOME:-}")"
+
+          pyreq_detail="N/A"
+          if [ "${pyreq_st}" = "skipped" ] && [ "${HAS_PYTHON_REQ:-}" != "true" ]; then
+            pyreq_detail="Not configured"
+          elif is_nonneg_int "${PYREQ_FILES_CHECKED:-}" && is_nonneg_int "${PYREQ_PACKAGES_CHECKED:-}" && is_nonneg_int "${PYREQ_HASHES_CHECKED:-}" && is_nonneg_int "${PYREQ_VIOLATIONS_COUNT:-}"; then
+            pyreq_detail="files: \`${PYREQ_FILES_CHECKED}\`, packages: \`${PYREQ_PACKAGES_CHECKED}\`, hashes: \`${PYREQ_HASHES_CHECKED}\`, violations: \`${PYREQ_VIOLATIONS_COUNT}\`"
+          elif [ "${pyreq_st}" = "failure" ]; then
+            pyreq_detail="Failed before scan (N/A)"
+          elif [ "${pyreq_st}" = "cancelled" ]; then
+            pyreq_detail="Cancelled before scan (N/A)"
+          fi
+
+          {
+            printf '### Weekly Security CI Summary — %s\n\n' "$(badge_for "${job_st}")"
+            if [ "${checkout_st}" = "failure" ] || [ "${checkout_st}" = "cancelled" ] || [ "${setup_node_st}" = "failure" ] || [ "${setup_node_st}" = "cancelled" ]; then
+              printf '> ⚠️ **Pre-gate setup issue:** Checkout = %s · Setup Node.js = %s\n\n' "$(badge_for "${checkout_st}")" "$(badge_for "${setup_node_st}")"
+            fi
+            printf '| Gate | Status | Details |\n'
+            printf '| :--- | :---: | :--- |\n'
+            printf '| **Gitleaks** | %s | %s |\n' "$(badge_for "${gitleaks_st}")" "$(gate_detail "${RUN_GITLEAKS:-}" "${gitleaks_st}" "SHA-256 verified CLI")"
+            printf '| **Trivy FS** | %s | %s |\n' "$(badge_for "${trivy_st}")" "$(gate_detail "${RUN_TRIVY:-}" "${trivy_st}" "Blocking --ignore-unfixed + unfixed summary")"
+            printf '| **SPDX Gate** | %s | %s |\n' "$(badge_for "${spdx_st}")" "$(gate_detail "${HAS_LOCKFILES:-}" "${spdx_st}" "Lockfile policy (fail-closed)")"
+            printf '| **Python Requirements** | %s | %s |\n' "$(badge_for "${pyreq_st}")" "${pyreq_detail}"
+            printf '| **npm audit** | %s | %s |\n\n' "$(badge_for "${audit_st}")" "$(gate_detail "${RUN_NPM_AUDIT:-}" "${audit_st}" "Production audit")"
+          } >> "${GITHUB_STEP_SUMMARY}"

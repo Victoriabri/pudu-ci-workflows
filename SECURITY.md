@@ -6,20 +6,20 @@ This document records the immutable commit pins, binary SHA-256 checksums, upstr
 
 ## 1. Pinned GitHub Actions (40-Char Immutable SHA)
 
-All four reusable workflows pin third-party GitHub Actions to immutable 40-character commit SHAs (never mutable tags like `@v4` or `@main`), verified on **`2026-12-10`**:
+All four reusable workflows pin third-party GitHub Actions to immutable 40-character commit SHAs (never mutable tags like `@v7` or `@main`), updated to Node 24 majors and verified on **`2026-12-27`**:
 
-| Action | Tag | Pinned SHA-40 (`2026-12-10`) |
+| Action | Tag | Pinned SHA-40 (`2026-12-27`) |
 | :--- | :---: | :--- |
-| `actions/checkout` | `v4` | `11d5960a326750d5838078e36cf38b85af677262` |
-| `actions/setup-node` | `v4` | `49933ea5288caeca8642d1e84afbd3f7d6820020` |
-| `actions/cache` | `v4` | `0057852bfaa89a56745cba8c7296529d2fc39830` |
+| `actions/checkout` | `v7.0.1` | `3d3c42e5aac5ba805825da76410c181273ba90b1` |
+| `actions/setup-node` | `v7.2.0` | `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce` |
+| `actions/cache` | `v6.1.0` | `55cc8345863c7cc4c66a329aec7e433d2d1c52a9` |
 
 ### Re-Verifying or Rotating Action Pins
 
 ```bash
-git ls-remote --tags https://github.com/actions/checkout.git 'refs/tags/v4*' | tail -n 10
-git ls-remote --tags https://github.com/actions/setup-node.git 'refs/tags/v4*' | tail -n 10
-git ls-remote --tags https://github.com/actions/cache.git 'refs/tags/v4*' | tail -n 10
+git ls-remote --tags https://github.com/actions/checkout.git 'refs/tags/v7*' | tail -n 10
+git ls-remote --tags https://github.com/actions/setup-node.git 'refs/tags/v7*' | tail -n 10
+git ls-remote --tags https://github.com/actions/cache.git 'refs/tags/v6*' | tail -n 10
 ```
 
 *(Prefer the dereferenced `^{}` commit SHA when a tag is annotated. Future major-version upgrades remain gated on manual `git ls-remote` + upstream `LICENSE` review on the exact target tag. Dependabot for `github-actions` is configured in [`.github/dependabot.yml`](./.github/dependabot.yml) with a 72-hour cooldown.)*

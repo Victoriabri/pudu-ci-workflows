@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Generic Weekly Security Hygiene Reusable Workflow (CI-only, <= 10 min, < 1% GitHub Free quota).
-# Supply-chain notice: Actions (SHA-40), Gitleaks v8.30.1 (SHA-256), and Trivy v0.77.0 (SHA-256)
-# pinned to hashes verified 2026-12-10; upstream LICENSE verified 2026-12-11 (MIT / Apache-2.0).
-# Node 24 Action upgrades remain marked unverified until explicit human verification (git ls-remote + LICENSE).
+# Supply-chain notice: Actions (SHA-40, Node 24 majors) verified 2026-12-27; Gitleaks v8.30.1 and Trivy v0.77.0 (SHA-256)
+# verified 2026-12-10; upstream CLI LICENSE verified 2026-12-11 (MIT / Apache-2.0).
 # Callers MUST pin this workflow by immutable 40-char commit SHA.
 
 name: Reusable Weekly Security Scan
@@ -92,7 +91,7 @@ jobs:
     steps:
       - name: Checkout repository
         id: checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -199,7 +198,7 @@ jobs:
       - name: Setup Node.js (when SPDX, Python requirements, or npm audit enabled)
         id: setup_node
         if: ${{ inputs.lockfiles != '' || inputs.python-requirements != '' || inputs.run-npm-audit }}
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
 

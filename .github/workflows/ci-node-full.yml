@@ -75,7 +75,7 @@ jobs:
           elif [ "${IGNORE_SCRIPTS}" = "false" ]; then
             npm ci
           else
-            echo "::error::Invalid ignore-scripts value: ${IGNORE_SCRIPTS}"
+            echo "::error::Invalid ignore-scripts value (expected true or false)."
             exit 2
           fi
 
@@ -91,7 +91,7 @@ jobs:
             script="${script%"${script##*[![:space:]]}"}"
             [ -z "${script}" ] && continue
             if [[ ! "${script}" =~ ^[A-Za-z0-9:_-]+$ ]]; then
-              echo "::error::Invalid build script name: ${script}"
+              echo "::error::Invalid build script name."
               exit 2
             fi
             npm run -- "${script}"
@@ -152,6 +152,7 @@ jobs:
           npm run -- "${E2E_SCRIPT}"
 
       - name: Scan filesystem with Trivy CLI (SHA-256 verified, CI-only)
+        id: trivy_scan
         # Never use curl|sh or mutable action tags; verify release tarball checksum before extraction.
         # CI-only security scanner; binary is never packaged or redistributed.
         # Upstream LICENSE for v0.77.0 verified 2026-12-11 (Apache-2.0).
@@ -162,8 +163,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${TRIVY_SHA256}" = "REPLACE_WITH_VERIFIED_SHA256" ] || [[ ! "${TRIVY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::TRIVY_SHA256 must be a verified 64-char hex SHA-256 checksum before enabling."
-            exit 1
+            echo "::error::TRIVY_SHA256 must be a verified 64-char hex SHA-256 checksum."
+            exit 2
           fi
           if [[ ! "${TRIVY_SEVERITY}" =~ ^(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL)(,(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL))*$ ]]; then
             echo "::error::Invalid trivy-severity input."
@@ -177,4 +178,50 @@ jobs:
           echo "${TRIVY_SHA256}  ${TARBALL}" | sha256sum -c -
           tar --no-same-owner -xzf "${TARBALL}" -C "${TMP_DIR}" trivy
           "${TMP_DIR}/trivy" --version
+          set +e
           "${TMP_DIR}/trivy" fs --scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 1 --ignore-unfixed .
+          TRIVY_GATE_RC=$?
+          set -e
+          UNFIXED_REPORT="${TMP_DIR}/trivy-unfixed.json"
+          set +e
+          "${TMP_DIR}/trivy" fs --scanners vuln --severity "HIGH,CRITICAL" --exit-code 0 --format json --output "${UNFIXED_REPORT}" .
+          TRIVY_INFO_RC=$?
+          set -e
+          UNFIXED_TOTAL="N/A"
+          UNFIXED_CRIT="N/A"
+          UNFIXED_HIGH="N/A"
+          if [ "${TRIVY_INFO_RC}" -ne 0 ]; then
+            echo "::warning::Trivy informational unfixed scan failed (exit ${TRIVY_INFO_RC}); reporting N/A."
+          elif [ -f "${UNFIXED_REPORT}" ] && command -v jq >/dev/null 2>&1; then
+            if UNFIXED_COUNTS="$(jq -r '
+              [(.Results // [])[] | (.Vulnerabilities // [])[] | select(((.FixedVersion // "") == "") and (.Severity == "CRITICAL" or .Severity == "HIGH"))] as $u |
+              "\($u | length) \($u | map(select(.Severity == "CRITICAL")) | length) \($u | map(select(.Severity == "HIGH")) | length)"
+            ' "${UNFIXED_REPORT}" 2>/dev/null)"; then
+              read -r c_tot c_crit c_high <<< "${UNFIXED_COUNTS}"
+              if [[ "${c_tot:-}" =~ ^[0-9]+$ && "${c_crit:-}" =~ ^[0-9]+$ && "${c_high:-}" =~ ^[0-9]+$ ]]; then
+                UNFIXED_TOTAL="${c_tot}"
+                UNFIXED_CRIT="${c_crit}"
+                UNFIXED_HIGH="${c_high}"
+              fi
+            fi
+          fi
+          echo "Trivy unfixed visibility (HIGH,CRITICAL): total=${UNFIXED_TOTAL}, critical=${UNFIXED_CRIT}, high=${UNFIXED_HIGH}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            if [ -L "${GITHUB_STEP_SUMMARY}" ] || { [ -e "${GITHUB_STEP_SUMMARY}" ] && [ ! -f "${GITHUB_STEP_SUMMARY}" ]; }; then
+              echo "::error::GITHUB_STEP_SUMMARY must be a regular file (symlink/non-regular blocked, S6)."
+              exit 2
+            fi
+            GATE_LABEL="PASS"
+            if [ "${TRIVY_GATE_RC}" -ne 0 ]; then
+              GATE_LABEL="FAIL (exit ${TRIVY_GATE_RC})"
+            fi
+            {
+              printf '### Trivy Unfixed Vulnerabilities Visibility (Informational)\n\n'
+              printf '| Metric | Count | Policy |\n'
+              printf '| :--- | :---: | :--- |\n'
+              printf '| **Unfixed `CRITICAL`** | `%s` | Informational (blocking scan uses `--ignore-unfixed`) |\n' "${UNFIXED_CRIT}"
+              printf '| **Unfixed `HIGH`** | `%s` | Informational (blocking scan uses `--ignore-unfixed`) |\n' "${UNFIXED_HIGH}"
+              printf '| **Unfixed Total (`HIGH,CRITICAL`)** | `%s` | Blocking gate (`%s`): `%s` |\n\n' "${UNFIXED_TOTAL}" "${TRIVY_SEVERITY}" "${GATE_LABEL}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${TRIVY_GATE_RC}"

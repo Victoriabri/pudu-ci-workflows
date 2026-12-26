@@ -179,6 +179,10 @@ jobs:
           RAW_FILES=("${NODE_TEST_DIR}"/*.test.mjs)
           TEST_FILES=()
           for f in "${RAW_FILES[@]}"; do
+            if [[ ! "${f}" =~ ${SAFE_PATH_RE} ]]; then
+              echo "::error::Unsafe test filename in node-test-dir."
+              exit 2
+            fi
             assert_confined_path "${f}" "file"
             TEST_FILES+=("${f}")
           done
@@ -348,7 +352,7 @@ jobs:
             t="${t%"${t##*[![:space:]]}"}"
             [ -z "${t}" ] && continue
             if [[ "${t}" == /* || "${t}" == -* || "${t}" == *".."* || ! "${t}" =~ ${SAFE_PATH_RE} ]]; then
-              echo "::error::Invalid repo-relative mermaid-lint-targets entry: ${t}"
+              echo "::error::Invalid repo-relative mermaid-lint-targets entry."
               exit 2
             fi
             assert_confined_path "${t}" "any"
@@ -431,7 +435,7 @@ jobs:
               exit 2
             fi
             assert_confined_path "${f}" "file"
-            lines="$(wc -l < "${f}" | tr -d '[:space:]')"
+            lines="$(awk 'END { print NR + 0 }' < "${f}")"
             bytes="$(wc -c < "${f}" | tr -d '[:space:]')"
             lines_pct="$(( (lines * 100) / MAX_LINES ))"
             bytes_pct="$(( (bytes * 100) / MAX_BYTES ))"

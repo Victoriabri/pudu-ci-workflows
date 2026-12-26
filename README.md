@@ -24,6 +24,8 @@ flowchart LR
 
 ## 1. Included Reusable Workflows
 
+| Workflow | Trigger | Target SLO | Primary Scope |
+| :--- | :---: | :---: | :--- |
 | [`.github/workflows/ci-node-fast.yml`](./.github/workflows/ci-node-fast.yml) | `workflow_call` | `< 90 s` (`< 30 s` docs) | `Gitleaks` secret scan, hardened lockfile SPDX/provenance gate + optional CycloneDX 1.5 SBOM, optional fail-closed `python-requirements` gate, fast unit or zero-install `node --test`, Mermaid lint, and `$GITHUB_STEP_SUMMARY`. |
 | [`.github/workflows/ci-node-full.yml`](./.github/workflows/ci-node-full.yml) | `workflow_call` | Ready PR / `main` | `npm ci --ignore-scripts`, validated build scripts, optional cached Playwright E2E, and `Trivy fs` vulnerability/secret scan. |
 | [`.github/workflows/ci-governance-generic.yml`](./.github/workflows/ci-governance-generic.yml) | `workflow_call` | `< 45 s` (`timeout 10m`) | Repo-agnostic Docs-as-Code CI: `Gitleaks`, optional `node --test` dir, eval harness, registry drift check, Mermaid lint, Markdown Dual Budget (`lines` & `bytes`), and `$GITHUB_STEP_SUMMARY`. |
@@ -31,12 +33,12 @@ flowchart LR
 
 <details>
 <summary>Detailed security & execution capabilities per workflow</summary>
-  
+
 - **`ci-node-fast.yml`:** `gitleaks` CLI `v8.30.1` (SHA-256 verified, `mktemp`/`--no-same-owner`, `--verbose --redact`); optional Mermaid lint (supports spaces & `&` via comma/newline-separated targets); hardened lockfile SPDX gate (`prod`/`dev` split, scoped `SPDX_ID:package_name` exceptions, copyleft hard veto, `strict-provenance: true` default with always-on validation of present `resolved`/`integrity`, optional deterministic CycloneDX 1.5 JSON `sbom-out`); optional fail-closed `python-requirements` (`==` + `--hash=sha256:`); optional `install-deps: false` + `node-test-files` (zero `npm ci` for self-contained Node tests) or `npm ci --ignore-scripts` + fast unit script; deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`).
 - **`ci-node-full.yml`:** `npm ci --ignore-scripts` (default `true`), validated build scripts, optional cached Playwright E2E, and `Trivy fs` `v0.77.0` vulnerability/secret scan (CLI binary verified by SHA-256 in isolated `mktemp` dir, blocking `--ignore-unfixed` gate + informational unfixed `HIGH`/`CRITICAL` visibility table in `$GITHUB_STEP_SUMMARY`).
 - **`ci-governance-generic.yml`:** `gitleaks` CLI `v8.30.1` (SHA-256), optional `node --test` directory, eval harness runner, docs/registry drift check, Mermaid lint (spaces & `&` supported), Markdown Dual Budget (exact line count via `awk` & bytes, warn `>= 80%`, fail `> 100%`), and deterministic `$GITHUB_STEP_SUMMARY` Markdown table (`if: always()`).
 - **`security-weekly.yml`:** Scheduled weekly security hygiene (`Gitleaks v8.30.1` full history + `Trivy fs v0.77.0` blocking `--ignore-unfixed` + unfixed `HIGH`/`CRITICAL` summary + optional SPDX lockfile re-audit with `strict-provenance: true` default and CycloneDX 1.5 `sbom-out`, optional `python-requirements` gate, optional production `npm audit`, plus `$GITHUB_STEP_SUMMARY`).
-  
+
 </details>
 
 ---

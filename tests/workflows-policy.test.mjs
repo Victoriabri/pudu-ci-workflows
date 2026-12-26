@@ -492,12 +492,31 @@ test("workflows wire step_summary safely (unique IDs, if: always(), 0 continue-o
         "setup_node",
         "mermaid_lint",
         "spdx_gate",
+        "python_requirements_gate",
         "install_deps",
         "unit_tests_npm",
         "unit_tests_node",
         "step_summary",
       ],
-      expectedStepOutputs: {},
+      expectedStepOutputs: {
+        python_requirements_gate: ["files_checked", "packages_checked", "hashes_checked", "violations_count"],
+      },
+    },
+    {
+      file: "security-weekly.yml",
+      expectedIds: [
+        "checkout",
+        "gitleaks",
+        "trivy_scan",
+        "setup_node",
+        "spdx_gate",
+        "python_requirements_gate",
+        "npm_audit",
+        "step_summary",
+      ],
+      expectedStepOutputs: {
+        python_requirements_gate: ["files_checked", "packages_checked", "hashes_checked", "violations_count"],
+      },
     },
   ];
 
@@ -885,6 +904,7 @@ test("ci-node-fast.yml executes real step_summary offline across Fast Tests prec
           GITLEAKS_OUTCOME: "success",
           MERMAID_LINT_OUTCOME: "skipped",
           SPDX_GATE_OUTCOME: "success",
+          PYTHON_REQ_OUTCOME: "skipped",
           INSTALL_DEPS_OUTCOME: "skipped",
           UNIT_TESTS_NPM_OUTCOME: "skipped",
           UNIT_TESTS_NODE_OUTCOME: "success",
@@ -892,6 +912,7 @@ test("ci-node-fast.yml executes real step_summary offline across Fast Tests prec
           RUN_UNIT_TESTS: "true",
           INSTALL_DEPS_ENABLED: "false",
           HAS_MERMAID: "false",
+          HAS_PYTHON_REQ: "false",
           HAS_NODE_TEST_FILES: "true",
           ...overrides,
         },
@@ -908,6 +929,7 @@ test("ci-node-fast.yml executes real step_summary offline across Fast Tests prec
     assert.ok(md1.includes("| **Gitleaks** | ✅ PASS | SHA-256 verified CLI |"));
     assert.ok(md1.includes("| **Mermaid Lint** | ⏭️ SKIPPED | Not configured |"));
     assert.ok(md1.includes("| **SPDX Gate** | ✅ PASS | Lockfile policy (fail-closed) |"));
+    assert.ok(md1.includes("| **Python Requirements** | ⏭️ SKIPPED | Not configured |"));
     assert.ok(md1.includes("| **Fast Tests** | ✅ PASS | `node --test` (install-deps: false) |"));
 
     // 2. docs-only: true -> SPDX & Fast Tests SKIPPED (Docs-only skip)
@@ -1042,7 +1064,7 @@ test("ci-node-fast.yml and security-weekly.yml enforce identical SPDX HARD_VETO_
   }
 });
 
-test("ci-node-fast.yml and security-weekly.yml expose strict-provenance (default true) & sbom-out with identical spdx_gate implementation", () => {
+test("ci-node-fast.yml and security-weekly.yml expose strict-provenance (default true), sbom-out, and python-requirements with exact parity", () => {
   const fastText = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8");
   const weeklyText = fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8");
 
@@ -1060,6 +1082,11 @@ test("ci-node-fast.yml and security-weekly.yml expose strict-provenance (default
       /^\s+sbom-out:\n(?:.*\n){1,4}\s+type:\s*string\n\s+default:\s*""/m,
       `${label} must declare optional string input sbom-out defaulting to ""`
     );
+    assert.match(
+      text,
+      /^\s+python-requirements:\n(?:.*\n){1,4}\s+type:\s*string\n\s+default:\s*""/m,
+      `${label} must declare optional string input python-requirements defaulting to ""`
+    );
     assert.ok(!text.includes("actions/upload-artifact"), `${label} must not add actions/upload-artifact`);
   }
 
@@ -1067,21 +1094,35 @@ test("ci-node-fast.yml and security-weekly.yml expose strict-provenance (default
   const weeklySteps = extractWorkflowSteps(weeklyText);
   const fastSpdx = fastSteps.find((s) => s.id === "spdx_gate");
   const weeklySpdx = weeklySteps.find((s) => s.id === "spdx_gate");
+  const fastPyReq = fastSteps.find((s) => s.id === "python_requirements_gate");
+  const weeklyPyReq = weeklySteps.find((s) => s.id === "python_requirements_gate");
+  const fastSetupNode = fastSteps.find((s) => s.id === "setup_node");
+  const weeklySetupNode = weeklySteps.find((s) => s.id === "setup_node");
   assert.ok(fastSpdx && fastSpdx.run, "ci-node-fast.yml missing spdx_gate run block");
   assert.ok(weeklySpdx && weeklySpdx.run, "security-weekly.yml missing spdx_gate run block");
+  assert.ok(fastPyReq && fastPyReq.run, "ci-node-fast.yml missing python_requirements_gate run block");
+  assert.ok(weeklyPyReq && weeklyPyReq.run, "security-weekly.yml missing python_requirements_gate run block");
+  assert.ok(fastSetupNode && fastSetupNode.ifExpr.includes("!inputs.docs-only"), "ci-node-fast setup_node if must run when !inputs.docs-only");
+  assert.ok(weeklySetupNode && weeklySetupNode.ifExpr.includes("inputs.python-requirements != ''"), "security-weekly setup_node if must include python-requirements");
 
-  for (const [label, spdx] of [
-    ["ci-node-fast.yml", fastSpdx],
-    ["security-weekly.yml", weeklySpdx],
+  for (const [label, spdx, pyReq] of [
+    ["ci-node-fast.yml", fastSpdx, fastPyReq],
+    ["security-weekly.yml", weeklySpdx, weeklyPyReq],
   ]) {
     assert.equal(spdx.env.STRICT_PROVENANCE, "${{ inputs.strict-provenance }}", `${label} missing STRICT_PROVENANCE env`);
     assert.equal(spdx.env.SBOM_OUT, "${{ inputs.sbom-out }}", `${label} missing SBOM_OUT env`);
+    assert.equal(pyReq.env.PYTHON_REQUIREMENTS, "${{ inputs.python-requirements }}", `${label} missing PYTHON_REQUIREMENTS env`);
   }
 
   assert.equal(
     fastSpdx.run,
     weeklySpdx.run,
     "ci-node-fast.yml and security-weekly.yml spdx_gate scripts must maintain exact parity"
+  );
+  assert.equal(
+    fastPyReq.run,
+    weeklyPyReq.run,
+    "ci-node-fast.yml and security-weekly.yml python_requirements_gate scripts must maintain exact parity"
   );
 });
 
@@ -1622,6 +1663,230 @@ test("spdx_gate executes offline: strict-provenance (PASS/FAIL), CycloneDX 1.5 s
     });
     assert.equal(rBadSummary.status, 2);
     assert.equal(fs.readFileSync(extTarget, "utf8"), "DO_NOT_TOUCH\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("python_requirements_gate executes offline: valid pins+hashes, negative rejections, S6 confinement, and summary chaining", () => {
+  const fastSteps = extractWorkflowSteps(fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8"));
+  const weeklySteps = extractWorkflowSteps(fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8"));
+  const pyGateRun = fastSteps.find((s) => s.id === "python_requirements_gate").run;
+  const fastSummaryRun = fastSteps.find((s) => s.id === "step_summary").run;
+  const weeklySummaryRun = weeklySteps.find((s) => s.id === "step_summary").run;
+
+  const h1 = "a".repeat(64);
+  const h2 = "0123456789abcdef".repeat(4);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-pyreq-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-pyreq-out-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "py & ml"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "py & ml", "requirements.txt"),
+      [
+        "# Pinned requirements with comments and continuations",
+        "",
+        `numpy==2.5.5 \\`,
+        `    --hash=sha256:${h1} \\`,
+        `    --hash=sha256:${h2} # inline comment`,
+        `typing_extensions[dev,lint]==1!4.16.0rc1.post1.dev0; python_version < "3.13" --hash=sha256:${h1}`,
+      ].join("\r\n") + "\r\n"
+    );
+    fs.writeFileSync(path.join(tmp, "req-extra.txt"), `scipy==1.18.1 --hash=sha256:${h2}\n`);
+    fs.writeFileSync(path.join(outside, "escape.txt"), `numpy==2.5.5 --hash=sha256:${h1}\n`);
+    fs.symlinkSync(outside, path.join(tmp, "linked_dir"));
+
+    // Valid CRLF + dedup ("file, ./file") + newline multi-file
+    const ghOutOk = path.join(tmp, "out-ok.txt");
+    const rOk = runBashScript(pyGateRun, {
+      cwd: tmp,
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        GITHUB_OUTPUT: ghOutOk,
+        PYTHON_REQUIREMENTS: "py & ml/requirements.txt, ./py & ml/requirements.txt\nreq-extra.txt\n",
+      },
+    });
+    assert.equal(rOk.status, 0, rOk.stderr);
+    const outOk = parseGithubOutput(ghOutOk);
+    assert.deepEqual(outOk, {
+      files_checked: "2",
+      packages_checked: "3",
+      hashes_checked: "4",
+      violations_count: "0",
+    });
+
+    // Chain into both ci-node-fast.yml and security-weekly.yml step_summary
+    const sumFast = path.join(tmp, "sum-fast.md");
+    const rSumFast = runBashScript(fastSummaryRun, {
+      cwd: tmp,
+      env: {
+        GITHUB_STEP_SUMMARY: sumFast,
+        JOB_STATUS: "success",
+        CHECKOUT_OUTCOME: "success",
+        SETUP_NODE_OUTCOME: "success",
+        GITLEAKS_OUTCOME: "success",
+        MERMAID_LINT_OUTCOME: "skipped",
+        SPDX_GATE_OUTCOME: "success",
+        PYTHON_REQ_OUTCOME: "success",
+        INSTALL_DEPS_OUTCOME: "skipped",
+        UNIT_TESTS_NPM_OUTCOME: "skipped",
+        UNIT_TESTS_NODE_OUTCOME: "success",
+        DOCS_ONLY: "false",
+        RUN_UNIT_TESTS: "true",
+        INSTALL_DEPS_ENABLED: "false",
+        HAS_MERMAID: "false",
+        HAS_PYTHON_REQ: "true",
+        HAS_NODE_TEST_FILES: "true",
+        PYREQ_FILES_CHECKED: outOk.files_checked,
+        PYREQ_PACKAGES_CHECKED: outOk.packages_checked,
+        PYREQ_HASHES_CHECKED: outOk.hashes_checked,
+        PYREQ_VIOLATIONS_COUNT: outOk.violations_count,
+      },
+    });
+    assert.equal(rSumFast.status, 0, rSumFast.stderr);
+    assert.ok(
+      fs.readFileSync(sumFast, "utf8").includes(
+        "| **Python Requirements** | ✅ PASS | files: `2`, packages: `3`, hashes: `4`, violations: `0` |"
+      )
+    );
+
+    const sumWeekly = path.join(tmp, "sum-weekly.md");
+    const runWeeklySummary = (summaryPath, overrides = {}) =>
+      runBashScript(weeklySummaryRun, {
+        cwd: tmp,
+        env: {
+          GITHUB_STEP_SUMMARY: summaryPath,
+          JOB_STATUS: "success",
+          CHECKOUT_OUTCOME: "success",
+          SETUP_NODE_OUTCOME: "success",
+          GITLEAKS_OUTCOME: "success",
+          TRIVY_OUTCOME: "success",
+          SPDX_GATE_OUTCOME: "success",
+          PYTHON_REQ_OUTCOME: "success",
+          NPM_AUDIT_OUTCOME: "skipped",
+          RUN_GITLEAKS: "true",
+          RUN_TRIVY: "true",
+          HAS_LOCKFILES: "true",
+          HAS_PYTHON_REQ: "true",
+          RUN_NPM_AUDIT: "false",
+          PYREQ_FILES_CHECKED: outOk.files_checked,
+          PYREQ_PACKAGES_CHECKED: outOk.packages_checked,
+          PYREQ_HASHES_CHECKED: outOk.hashes_checked,
+          PYREQ_VIOLATIONS_COUNT: outOk.violations_count,
+          ...overrides,
+        },
+      });
+    const rSumWeekly = runWeeklySummary(sumWeekly);
+    assert.equal(rSumWeekly.status, 0, rSumWeekly.stderr);
+    assert.ok(
+      fs.readFileSync(sumWeekly, "utf8").includes(
+        "| **Python Requirements** | ✅ PASS | files: `2`, packages: `3`, hashes: `4`, violations: `0` |"
+      )
+    );
+
+    // Negative & S6 checks for security-weekly.yml step_summary
+    const sumWeeklyFail = path.join(tmp, "sum-weekly-fail.md");
+    const rWeeklyFail = runWeeklySummary(sumWeeklyFail, {
+      JOB_STATUS: "failure",
+      CHECKOUT_OUTCOME: "failure",
+      PYTHON_REQ_OUTCOME: "failure",
+      PYREQ_FILES_CHECKED: "",
+      PYREQ_PACKAGES_CHECKED: "",
+      PYREQ_HASHES_CHECKED: "",
+      PYREQ_VIOLATIONS_COUNT: "",
+      GITLEAKS_OUTCOME: "success\n| **Injected** | ✅ PASS |",
+    });
+    assert.equal(rWeeklyFail.status, 0);
+    const mdWeeklyFail = fs.readFileSync(sumWeeklyFail, "utf8");
+    assert.ok(mdWeeklyFail.includes("Pre-gate setup issue"));
+    assert.ok(mdWeeklyFail.includes("Failed before scan (N/A)"));
+    assert.ok(!mdWeeklyFail.includes("Injected"));
+    assert.ok(mdWeeklyFail.includes("⚪ UNKNOWN"));
+
+    const rWeeklyEmpty = runWeeklySummary("");
+    assert.equal(rWeeklyEmpty.status, 0);
+    assert.match(rWeeklyEmpty.stdout, /::warning::GITHUB_STEP_SUMMARY is not set/);
+
+    const extSentinel = path.join(outside, "sentinel.txt");
+    fs.writeFileSync(extSentinel, "KEEP\n");
+    const symOut = path.join(tmp, "sym-out.txt");
+    fs.symlinkSync(extSentinel, symOut);
+    const danglingOut = path.join(tmp, "dangling-out.txt");
+    fs.symlinkSync(path.join(outside, "never.txt"), danglingOut);
+    const dirOut = path.join(tmp, "dir-out");
+    fs.mkdirSync(dirOut);
+    for (const badTarget of [symOut, danglingOut, dirOut]) {
+      assert.equal(runWeeklySummary(badTarget).status, 2);
+      const rPyBadOut = runBashScript(pyGateRun, {
+        cwd: tmp,
+        env: { GITHUB_WORKSPACE: tmp, GITHUB_OUTPUT: badTarget, PYTHON_REQUIREMENTS: "req-extra.txt" },
+      });
+      assert.equal(rPyBadOut.status, 2, `Expected exit 2 for bad GITHUB_OUTPUT target: ${badTarget}`);
+    }
+    assert.equal(fs.readFileSync(extSentinel, "utf8"), "KEEP\n");
+    assert.equal(fs.existsSync(path.join(outside, "never.txt")), false);
+
+    // Negative policy rejections (exit 1), including pip parser differentials
+    const badReqCases = [
+      { name: "missing-hash", body: "numpy==2.5.5\n", reason: "missing_sha256_hash" },
+      { name: "gte-pin", body: `numpy>=2.5.5 --hash=sha256:${h1}\n`, reason: "not_exact_pin" },
+      { name: "wildcard-pin", body: `numpy==2.5.* --hash=sha256:${h1}\n`, reason: "not_exact_pin" },
+      { name: "weak-md5-hash", body: `numpy==2.5.5 --hash=md5:${"a".repeat(32)}\n`, reason: "invalid_hash_or_option" },
+      { name: "weak-sha1-hash", body: `numpy==2.5.5 --hash=sha1:${"a".repeat(40)}\n`, reason: "invalid_hash_or_option" },
+      { name: "short-sha256", body: "numpy==2.5.5 --hash=sha256:abcd\n", reason: "invalid_hash_or_option" },
+      { name: "extra-index-url", body: "--extra-index-url https://evil.example/simple\n", reason: "forbidden_flag:--extra-index-url" },
+      { name: "index-url", body: "--index-url https://evil.example/simple\n", reason: "forbidden_flag:--index-url" },
+      { name: "short-index-url", body: "-i https://evil.example/simple\n", reason: "forbidden_flag:-i" },
+      { name: "find-links", body: "--find-links ./wheels\n", reason: "forbidden_flag:--find-links" },
+      { name: "short-find-links", body: "-f ./wheels\n", reason: "forbidden_flag:-f" },
+      { name: "trusted-host", body: "--trusted-host evil.example\n", reason: "forbidden_flag:--trusted-host" },
+      { name: "editable-short", body: "-e .\n", reason: "forbidden_flag:-e" },
+      { name: "editable-long", body: "--editable git+https://example.com/repo.git\n", reason: "forbidden_flag:--editable" },
+      { name: "nested-req", body: "-r other.txt\n", reason: "forbidden_flag:-r" },
+      { name: "constraint-file", body: "-c constraints.txt\n", reason: "forbidden_flag:-c" },
+      { name: "inline-forbidden-after-hash", body: `numpy==2.5.5 --hash=sha256:${h1} --extra-index-url https://evil.example/simple\n`, reason: "forbidden_flag:--extra-index-url" },
+      { name: "direct-url", body: `https://evil.example/pkg-1.0.0.whl --hash=sha256:${h1}\n`, reason: "forbidden_unpinned_source" },
+      { name: "pep508-at-url", body: `pkg @ https://evil.example/pkg.whl --hash=sha256:${h1}\n`, reason: "forbidden_unpinned_source" },
+      { name: "git-vcs", body: `git+https://evil.example/pkg.git@main --hash=sha256:${h1}\n`, reason: "forbidden_unpinned_source" },
+      { name: "local-path", body: `./local-pkg --hash=sha256:${h1}\n`, reason: "forbidden_unpinned_source" },
+      { name: "empty-comments-only", body: "# only comments\n\n", reason: "empty_requirements_file" },
+      { name: "dangling-cont", body: "numpy==2.5.5 \\\n", reason: "dangling_line_continuation" },
+      { name: "bare-cr-comment-smuggle", body: `# ok\r--extra-index-url https://evil.example/simple\nnumpy==2.5.5 --hash=sha256:${h1}\n`, reason: "unsafe_control_or_bidi_char" },
+      { name: "bare-cr-inline-smuggle", body: `numpy==2.5.5 --hash=sha256:${h1} # ok\r-e .\n`, reason: "unsafe_control_or_bidi_char" },
+      { name: "unicode-nel-smuggle", body: `# ok\u0085--extra-index-url https://evil.example/simple\nnumpy==2.5.5 --hash=sha256:${h1}\n`, reason: "unsafe_control_or_bidi_char" },
+      { name: "unicode-ls-smuggle", body: `# ok\u2028-e .\nnumpy==2.5.5 --hash=sha256:${h1}\n`, reason: "unsafe_control_or_bidi_char" },
+      { name: "unicode-ps-smuggle", body: `# ok\u2029-r evil.txt\nnumpy==2.5.5 --hash=sha256:${h1}\n`, reason: "unsafe_control_or_bidi_char" },
+      { name: "comment-backslash-cont", body: `# note \\\nnumpy==2.5.5 --hash=sha256:${h1}\n`, reason: "ambiguous_comment_continuation" },
+      { name: "inline-comment-trailing-backslash", body: `numpy==2.5.5 --hash=sha256:${h1} # note \\\nscipy==1.18.1 --hash=sha256:${h2}\n`, reason: "ambiguous_inline_comment_continuation" },
+      { name: "backslash-before-inline-comment", body: `numpy==2.5.5 \\ # note\n--hash=sha256:${h1}\n`, reason: "ambiguous_inline_comment_continuation" },
+      { name: "trailing-space-after-backslash", body: `numpy==2.5.5 \\ \n--hash=sha256:${h1}\n`, reason: "ambiguous_trailing_space_continuation" },
+      { name: "no-space-before-backslash-glues-tokens", body: `numpy==2.5.5\\\n--hash=sha256:${h1}\n`, reason: "not_exact_pin" },
+      { name: "comment-inside-continuation", body: `numpy==2.5.5 \\\n# mid comment\n--hash=sha256:${h1}\n`, reason: "comment_inside_continuation" },
+      { name: "unclosed-quote", body: `numpy==2.5.5; python_version < "3.13 --hash=sha256:${h1}\n`, reason: "unclosed_quote" },
+    ];
+    for (const tc of badReqCases) {
+      const fname = `bad-${tc.name}.txt`;
+      fs.writeFileSync(path.join(tmp, fname), tc.body);
+      const ghOutBad = path.join(tmp, `out-${tc.name}.txt`);
+      const res = runBashScript(pyGateRun, {
+        cwd: tmp,
+        env: { GITHUB_WORKSPACE: tmp, GITHUB_OUTPUT: ghOutBad, PYTHON_REQUIREMENTS: fname },
+      });
+      assert.equal(res.status, 1, `Expected exit 1 for ${tc.name}, got ${res.status}`);
+      assert.ok(res.stderr.includes(tc.reason), `Expected ${tc.reason} for ${tc.name}: ${res.stderr}`);
+      const vCount = Number(parseGithubOutput(ghOutBad).violations_count);
+      assert.ok(Number.isInteger(vCount) && vCount >= 1, `Expected >= 1 violation recorded in GITHUB_OUTPUT for ${tc.name}, got ${vCount}`);
+    }
+
+    // S6 confinement rejections (exit 2)
+    for (const badPath of ["linked_dir/escape.txt", "../escape.txt", "/etc/passwd", "--flag", " , "]) {
+      const rConf = runBashScript(pyGateRun, {
+        cwd: tmp,
+        env: { GITHUB_WORKSPACE: tmp, PYTHON_REQUIREMENTS: badPath },
+      });
+      assert.equal(rConf.status, 2, `Expected exit 2 for unsafe python-requirements path: ${badPath}`);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });

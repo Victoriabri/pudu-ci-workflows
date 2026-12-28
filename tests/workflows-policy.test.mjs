@@ -2118,3 +2118,94 @@ test("security-weekly.yml opt-in gitleaks-sarif-out & trivy-sarif-out enforce S1
     fs.rmSync(outside, { recursive: true, force: true });
   }
 });
+
+test("workflow security hardening: least-privilege permissions, safe triggers, bounded timeouts, HTTPS-only curl, and dynamic leak-pattern check", () => {
+  const writePermRe = /^\s*(?:permissions:\s*['"]?write-all['"]?|[a-z0-9-]+:\s*['"]?write['"]?(?:\s|$|#)|permissions:\s*\{[^}]*\bwrite\b)/im;
+  const riskyTriggerRe = /^\s*(?:pull_request_target|workflow_run)\s*:/m;
+  for (const wf of EXPECTED_WORKFLOWS) {
+    const content = fs.readFileSync(path.join(WORKFLOWS_DIR, wf), "utf8");
+    assert.ok(!writePermRe.test(content), `${wf} must not request write permissions`);
+    assert.ok(!riskyTriggerRe.test(content), `${wf} must not use pull_request_target or workflow_run`);
+    const jobsSec = content.slice(content.search(/^jobs:\s*$/m));
+    const jobCount = [...jobsSec.matchAll(/^  [A-Za-z0-9_-]+:\s*$/gm)].length;
+    const timeouts = [...jobsSec.matchAll(/^\s*timeout-minutes:\s*(\d+)\s*$/gm)].map((m) => Number(m[1]));
+    assert.equal(timeouts.length, jobCount, `${wf} every job must declare timeout-minutes`);
+    assert.ok(timeouts.length >= 1 && timeouts.every((t) => t >= 1 && t <= 60), `${wf} timeout-minutes must be in 1..60`);
+    for (const step of extractWorkflowSteps(content)) {
+      if (!step.run) continue;
+      for (const line of step.run.replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
+        if (line.trim().startsWith("#")) continue;
+        if (/(?:^|[\s;&|(`])(?:\/[\w/.-]+\/)?curl\s+/.test(line)) {
+          assert.ok(line.includes("--proto '=https'") && line.includes("--tlsv1.2"), `${wf} curl must enforce HTTPS + TLS 1.2: ${line}`);
+        }
+      }
+    }
+  }
+  const dynSamples = [["", "ho" + "me", "alice", "repo"].join("/"), ["", "sr" + "v", "shared", "file"].join("/"), `node.ts${".net"}/api`];
+  for (const sample of dynSamples) assert.ok(FORBIDDEN_PRIVATE_LEAK_PATTERNS.some((re) => re.test(sample)), "Leak pattern failed on dynamic sample");
+});
+
+test("ci-node-full.yml opt-in build_provenance emits deterministic own-schema 0600 JSON, enforces S6 confinement, and rejects bad subjects/paths", () => {
+  const full = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-full.yml"), "utf8");
+  assert.match(full, /^\s+provenance-out:\n[\s\S]*?default:\s*""/m);
+  assert.match(full, /^\s+provenance-subjects:\n[\s\S]*?default:\s*""/m);
+  const provStep = extractWorkflowSteps(full).find((s) => s.id === "build_provenance");
+  assert.ok(provStep && provStep.run, "ci-node-full.yml missing build_provenance step");
+  assert.equal(provStep.ifExpr, "${{ inputs.provenance-out != '' }}");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-prov-")), outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-prov-out-"));
+  try {
+    fs.mkdirSync(path.join(tmp, "dist"), { recursive: true });
+    const fA = path.join(tmp, "dist", "a.bin"), fB = path.join(tmp, "dist", "b.bin");
+    fs.writeFileSync(fA, "alpha-artifact\n"); fs.writeFileSync(fB, "beta-artifact\n");
+    const shaA = crypto.createHash("sha256").update("alpha-artifact\n").digest("hex");
+    const shaB = crypto.createHash("sha256").update("beta-artifact\n").digest("hex");
+    const baseEnv = {
+      GITHUB_WORKSPACE: tmp, PROVENANCE_OUT: "reports/prov.json", PROVENANCE_SUBJECTS: "dist/b.bin,\ndist/a.bin",
+      BUILD_SCRIPTS: "build:web, build:ext", IGNORE_SCRIPTS: "true", NODE_VERSION_INPUT: "22",
+      GH_REPOSITORY: "org/demo", GH_SHA: "a".repeat(40), GH_REF: "refs/heads/main",
+      GH_WORKFLOW_REF: "org/pudu-ci-workflows/.github/workflows/ci-node-full.yml@refs/heads/main", GH_RUN_ID: "42", GH_RUN_ATTEMPT: "1",
+    };
+
+    const sumFile = path.join(tmp, "summary.md");
+    const r1 = runBashScript(provStep.run, { cwd: tmp, env: { ...baseEnv, GITHUB_STEP_SUMMARY: sumFile } });
+    assert.equal(r1.status, 0, r1.stderr);
+    const outPath = path.join(tmp, "reports", "prov.json");
+    assert.equal(fs.lstatSync(outPath).mode & 0o777, 0o600);
+    const raw1 = fs.readFileSync(outPath, "utf8"), doc = JSON.parse(raw1);
+    assert.equal(doc.schema, "pudu-ci-workflows/build-provenance/v1");
+    assert.deepEqual(doc.subjects, [{ path: "dist/a.bin", sha256: shaA, bytes: 15 }, { path: "dist/b.bin", sha256: shaB, bytes: 14 }]);
+    assert.ok(!/slsa|in-toto/i.test(raw1), "own provenance schema must not claim slsa/in-toto URIs");
+    const md = fs.readFileSync(sumFile, "utf8");
+    assert.ok(md.includes("pudu-ci-workflows/build-provenance/v1") && !md.includes("reports/prov.json"));
+
+    // Byte-for-byte determinism + cleanMeta redacts token-bearing metadata to "unknown"
+    assert.equal(runBashScript(provStep.run, { cwd: tmp, env: baseEnv }).status, 0);
+    assert.equal(fs.readFileSync(outPath, "utf8"), raw1);
+    const dirtyOut = path.join(tmp, "reports", "dirty-meta.json");
+    assert.equal(runBashScript(provStep.run, { cwd: tmp, env: { ...baseEnv, PROVENANCE_OUT: "reports/dirty-meta.json", GH_REF: `refs/heads/feat_${["ghp", "12345678901234567890"].join("_")}` } }).status, 0);
+    assert.equal(JSON.parse(fs.readFileSync(dirtyOut, "utf8")).source.ref, "unknown");
+
+    // Fail-closed exit 2: empty/missing/dup/self/symlink/traversal subjects & unsafe provenance-out/ignore-scripts/summary (0 side effects)
+    fs.symlinkSync(outside, path.join(tmp, "linked_dir")); fs.writeFileSync(path.join(outside, "ext.bin"), "ext");
+    fs.mkdirSync(path.join(tmp, "dir_target")); fs.writeFileSync(path.join(tmp, "reg_file"), "x");
+    for (const ov of [
+      { PROVENANCE_SUBJECTS: "" }, { PROVENANCE_SUBJECTS: " , \n " }, { PROVENANCE_SUBJECTS: "dist/missing.bin" },
+      { PROVENANCE_SUBJECTS: "dist" }, { PROVENANCE_SUBJECTS: "dist/a.bin,dist/a.bin" }, { PROVENANCE_SUBJECTS: "reports/prov.json" },
+      { PROVENANCE_SUBJECTS: "linked_dir/ext.bin" }, { PROVENANCE_SUBJECTS: "../outside.bin" }, { PROVENANCE_SUBJECTS: ".git/config" },
+      { PROVENANCE_OUT: "../esc.json" }, { PROVENANCE_OUT: "/tmp/abs.json" }, { PROVENANCE_OUT: "linked_dir/p.json" },
+      { PROVENANCE_OUT: "reg_file/p.json" }, { PROVENANCE_OUT: "dir_target" }, { PROVENANCE_OUT: ".git/config" },
+      { PROVENANCE_OUT: "-flag.json" }, { PROVENANCE_OUT: " reports/prov.json\n" }, { IGNORE_SCRIPTS: "maybe" },
+    ]) {
+      assert.equal(runBashScript(provStep.run, { cwd: tmp, env: { ...baseEnv, ...ov } }).status, 2, `expected exit 2 for ${JSON.stringify(ov)}`);
+    }
+    const sentinel = path.join(outside, "prov-sentinel.txt"); fs.writeFileSync(sentinel, "INTACT\n");
+    const symSum = path.join(tmp, "sym-prov-sum.md"); fs.symlinkSync(sentinel, symSum);
+    assert.equal(runBashScript(provStep.run, { cwd: tmp, env: { ...baseEnv, PROVENANCE_OUT: "reports/no-write-bad-sum.json", GITHUB_STEP_SUMMARY: symSum } }).status, 2);
+    assert.equal(fs.existsSync(path.join(tmp, "reports", "no-write-bad-sum.json")), false);
+    assert.equal(fs.readFileSync(sentinel, "utf8"), "INTACT\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});

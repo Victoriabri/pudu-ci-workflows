@@ -539,6 +539,8 @@ test("workflows wire step_summary safely (unique IDs, if: always(), 0 continue-o
     "inputs.python-requirements",
     "inputs.npm-audit-dirs",
     "inputs.trivy-severity",
+    "inputs.gitleaks-sarif-out",
+    "inputs.trivy-sarif-out",
   ];
 
   for (const spec of targets) {
@@ -1927,7 +1929,8 @@ test("security-weekly.yml and ci-node-full.yml preserve blocking Trivy gate, SHA
   const fullTrivy = fullSteps.find((s) => s.id === "trivy_scan");
   assert.ok(weeklyTrivy && weeklyTrivy.run, "security-weekly.yml missing trivy_scan");
   assert.ok(fullTrivy && fullTrivy.run, "ci-node-full.yml missing trivy_scan");
-  assert.equal(weeklyTrivy.run, fullTrivy.run, "security-weekly.yml and ci-node-full.yml trivy_scan scripts must match");
+  const extractCore = (txt) => txt.slice(txt.indexOf('TARBALL='), txt.indexOf('} >> "${GITHUB_STEP_SUMMARY}"\nfi\n') + 33);
+  assert.equal(extractCore(weeklyTrivy.run), extractCore(fullTrivy.run), "shared Trivy core in security-weekly.yml and ci-node-full.yml must match byte-for-byte");
 
   const run = weeklyTrivy.run;
   assert.ok(run.includes('--scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 1 --ignore-unfixed .'));
@@ -2042,6 +2045,74 @@ test("security-weekly.yml and ci-node-full.yml preserve blocking Trivy gate, SHA
     fs.symlinkSync(extTarget, symSummary);
     assert.equal(runTrivyStub({ STUB_JSON: sample, GITHUB_STEP_SUMMARY: symSummary }).status, 2);
     assert.equal(fs.readFileSync(extTarget, "utf8"), "INTACT\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("security-weekly.yml opt-in gitleaks-sarif-out & trivy-sarif-out enforce S1 allowlist, 0600, S6 confinement & fail-closed exit 2", () => {
+  const steps = extractWorkflowSteps(fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8"));
+  const glRun = steps.find((s) => s.id === "gitleaks").run, trRun = steps.find((s) => s.id === "trivy_scan").run, sumRun = steps.find((s) => s.id === "step_summary").run;
+  const mkHarness = (run, marker) => `${run.slice(0, run.indexOf('TMP_DIR="$(mktemp -d)"'))}TMP_DIR="\${STUB_TMP_DIR}"\nTMP_OUT=""\ntrap 'rm -rf -- ${"${TMP_OUT:+\"${TMP_OUT}\"}"}' EXIT\n${run.slice(run.indexOf(marker) + marker.length)}`;
+  const glHarness = mkHarness(glRun, '"${TMP_DIR}/gitleaks" version\n'), trHarness = mkHarness(trRun, '"${TMP_DIR}/trivy" --version\n');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-sarif-")), outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-sarif-out-"));
+  try {
+    const fakeTok = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("_");
+    const rawSarifFile = path.join(tmp, "stub.sarif"), emptySarifFile = path.join(tmp, "null-res.sarif"), badSarifFile = path.join(tmp, "bad.sarif");
+    fs.writeFileSync(rawSarifFile, JSON.stringify({
+      version: "2.1.0",
+      runs: [{ tool: { driver: { name: "StubTool", version: "1.0" } }, artifacts: [{ contents: { text: fakeTok } }], results: [{ ruleId: "github-pat", message: { text: `leaked ${fakeTok}` }, properties: { author: "a@b", secret: fakeTok }, partialFingerprints: { primaryLocationLineHash: "abc123", commitSha: "deadbeef", email: "x@y" }, suppressions: [{ kind: "inSource", status: "accepted", properties: { expires: "2027-01-20" } }], locations: [{ message: { text: fakeTok }, physicalLocation: { artifactLocation: { uri: "sample.env" }, region: { startLine: 1, snippet: { text: `TOKEN=${fakeTok}` } }, contextRegion: { snippet: { text: fakeTok } } } }] }] }],
+    }), { mode: 0o600 });
+    fs.writeFileSync(emptySarifFile, JSON.stringify({ version: "2.1.0", runs: [{ tool: { driver: { name: "StubTool" } }, results: null }] }), { mode: 0o600 });
+    fs.writeFileSync(badSarifFile, JSON.stringify({ version: "2.0.0", runs: [] }), { mode: 0o600 });
+    fs.writeFileSync(path.join(tmp, "gitleaks"), `#!/usr/bin/env bash\nset -euo pipefail\nout=""\nwhile [ "$#" -gt 0 ]; do if [ "$1" = "--report-path" ]; then out="$2"; shift 2; else shift; fi; done\nif [ -n "\${out}" ]; then cp "\${STUB_SARIF}" "\${out}"; fi\nexit "\${STUB_GL_RC:-0}"\n`, { mode: 0o700 });
+    fs.writeFileSync(path.join(tmp, "trivy"), `#!/usr/bin/env bash\nset -euo pipefail\nif [[ "$*" == *"--format sarif"* ]]; then\n  out=""; while [ "$#" -gt 0 ]; do if [ "$1" = "--output" ]; then out="$2"; shift 2; else shift; fi; done\n  if [ "\${STUB_SARIF_RC:-0}" -eq 0 ]; then cp "\${STUB_SARIF}" "\${out}"; fi\n  exit "\${STUB_SARIF_RC:-0}"\nfi\nif [[ "$*" == *"--ignore-unfixed"* ]]; then exit "\${STUB_GATE_RC:-0}"; fi\nout=""; while [ "$#" -gt 0 ]; do if [ "$1" = "--output" ]; then out="$2"; shift 2; else shift; fi; done\nprintf '{"Results":[]}\\n' > "\${out}"\nexit 0\n`, { mode: 0o700 });
+
+    // 1) Default "" (and unset env) writes 0 SARIF files & preserves exit codes
+    assert.equal(runBashScript(glHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, GITLEAKS_SHA256 } }).status, 0);
+    assert.equal(runBashScript(trHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, TRIVY_SHA256, TRIVY_SEVERITY: "HIGH,CRITICAL" } }).status, 0);
+    assert.equal(fs.existsSync(path.join(tmp, "reports")), false);
+
+    // 2) Opt-in SARIF: 0600, strict S1 allowlist (0 contextRegion/snippet/properties/artifacts/commitSha), preserves exit 0 & 1
+    const sumFile = path.join(tmp, "summary.md");
+    assert.equal(runBashScript(glHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, GITHUB_STEP_SUMMARY: sumFile, STUB_TMP_DIR: tmp, STUB_SARIF: rawSarifFile, STUB_GL_RC: "1", GITLEAKS_SHA256, GITLEAKS_SARIF_OUT: "reports/gl.sarif" } }).status, 1);
+    assert.equal(runBashScript(glHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, STUB_SARIF: emptySarifFile, STUB_GL_RC: "0", GITLEAKS_SHA256, GITLEAKS_SARIF_OUT: "reports/gl0.sarif" } }).status, 0);
+    assert.equal(runBashScript(trHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, GITHUB_STEP_SUMMARY: sumFile, STUB_TMP_DIR: tmp, STUB_SARIF: rawSarifFile, STUB_GATE_RC: "1", TRIVY_SHA256, TRIVY_SEVERITY: "HIGH,CRITICAL", TRIVY_SARIF_OUT: "reports/trivy.sarif" } }).status, 1);
+    for (const rel of ["reports/gl.sarif", "reports/trivy.sarif"]) {
+      const p = path.join(tmp, rel), raw = fs.readFileSync(p, "utf8"), doc = JSON.parse(raw);
+      assert.equal(fs.lstatSync(p).mode & 0o777, 0o600);
+      assert.ok(!raw.includes(fakeTok) && !raw.includes("contextRegion") && !raw.includes("snippet") && !raw.includes("artifacts") && !raw.includes("commitSha"));
+      assert.equal(doc.runs[0].results[0].message.text, "[redacted]");
+      assert.equal(doc.runs[0].results[0].partialFingerprints.primaryLocationLineHash, "abc123");
+      assert.equal(doc.runs[0].results[0].suppressions[0].properties.expires, "2027-01-20");
+    }
+    assert.ok(fs.readFileSync(sumFile, "utf8").includes("Gitleaks Sanitized SARIF") && fs.readFileSync(sumFile, "utf8").includes("Trivy Sanitized SARIF"));
+
+    // 3) Fail-closed exit 2: corrupt SARIF, Trivy SARIF rc=1 (gate=0 -> 2; gate=1 -> 1), symlink GITHUB_STEP_SUMMARY, S6 bad paths
+    assert.equal(runBashScript(glHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, STUB_SARIF: badSarifFile, GITLEAKS_SHA256, GITLEAKS_SARIF_OUT: "reports/bad-gl.sarif" } }).status, 2);
+    assert.equal(fs.existsSync(path.join(tmp, "reports", "bad-gl.sarif")), false);
+    assert.equal(runBashScript(trHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, STUB_SARIF: badSarifFile, TRIVY_SHA256, TRIVY_SEVERITY: "HIGH,CRITICAL", TRIVY_SARIF_OUT: "reports/bad-tr.sarif" } }).status, 2);
+    assert.equal(runBashScript(trHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, STUB_SARIF_RC: "1", STUB_GATE_RC: "0", TRIVY_SHA256, TRIVY_SEVERITY: "HIGH,CRITICAL", TRIVY_SARIF_OUT: "reports/fail-tr.sarif" } }).status, 2);
+    assert.equal(runBashScript(trHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, STUB_SARIF_RC: "1", STUB_GATE_RC: "1", TRIVY_SHA256, TRIVY_SEVERITY: "HIGH,CRITICAL", TRIVY_SARIF_OUT: "reports/fail-tr2.sarif" } }).status, 1);
+
+    const extTarget = path.join(outside, "gl-sentinel.txt"); fs.writeFileSync(extTarget, "INTACT\n");
+    const symSum = path.join(tmp, "sym-gl-sum.md"); fs.symlinkSync(extTarget, symSum);
+    assert.equal(runBashScript(glHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, GITHUB_STEP_SUMMARY: symSum, STUB_TMP_DIR: tmp, STUB_SARIF: emptySarifFile, GITLEAKS_SHA256, GITLEAKS_SARIF_OUT: "reports/gl-sym.sarif" } }).status, 2);
+    assert.equal(fs.readFileSync(extTarget, "utf8"), "INTACT\n");
+
+    fs.symlinkSync(outside, path.join(tmp, "linked_dir")); fs.mkdirSync(path.join(tmp, "dir_target")); fs.writeFileSync(path.join(tmp, "reg_file"), "x");
+    for (const bad of ["../escape.sarif", "/tmp/abs.sarif", "linked_dir/out.sarif", "dir_target", "reg_file/out.sarif", "reports/", "-flag.sarif", "a//b.sarif", ".", ".git/config"]) {
+      assert.equal(runBashScript(glHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, GITLEAKS_SHA256, GITLEAKS_SARIF_OUT: bad } }).status, 2, `gl bad: ${bad}`);
+      assert.equal(runBashScript(trHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, TRIVY_SHA256, TRIVY_SEVERITY: "HIGH,CRITICAL", TRIVY_SARIF_OUT: bad } }).status, 2, `tr bad: ${bad}`);
+    }
+
+    // 4) step_summary renders opt-in SARIF labels without exposing raw paths
+    const sum2 = path.join(tmp, "summary2.md");
+    assert.equal(runBashScript(sumRun, { cwd: tmp, env: { GITHUB_STEP_SUMMARY: sum2, JOB_STATUS: "success", CHECKOUT_OUTCOME: "success", SETUP_NODE_OUTCOME: "skipped", GITLEAKS_OUTCOME: "success", TRIVY_OUTCOME: "success", SPDX_GATE_OUTCOME: "skipped", PYTHON_REQ_OUTCOME: "skipped", NPM_AUDIT_OUTCOME: "skipped", RUN_GITLEAKS: "true", RUN_TRIVY: "true", HAS_GITLEAKS_SARIF: "true", HAS_TRIVY_SARIF: "true", HAS_LOCKFILES: "false", HAS_PYTHON_REQ: "false", RUN_NPM_AUDIT: "false" } }).status, 0);
+    const md2 = fs.readFileSync(sum2, "utf8");
+    assert.ok(md2.includes("sanitized SARIF") && !md2.includes("reports/gl.sarif"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });

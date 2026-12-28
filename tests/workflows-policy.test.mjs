@@ -2120,25 +2120,29 @@ test("security-weekly.yml opt-in gitleaks-sarif-out & trivy-sarif-out enforce S1
 });
 
 test("workflow security hardening: least-privilege permissions, safe triggers, bounded timeouts, HTTPS-only curl, and dynamic leak-pattern check", () => {
-  const writePermRe = /^\s*(?:permissions:\s*write-all|(?:contents|id-token|packages|pull-requests|actions|security-events|statuses|checks):\s*write)\b/im;
+  const writePermRe = /^\s*(?:permissions:\s*['"]?write-all['"]?|[a-z0-9-]+:\s*['"]?write['"]?(?:\s|$|#)|permissions:\s*\{[^}]*\bwrite\b)/im;
   const riskyTriggerRe = /^\s*(?:pull_request_target|workflow_run)\s*:/m;
   for (const wf of EXPECTED_WORKFLOWS) {
     const content = fs.readFileSync(path.join(WORKFLOWS_DIR, wf), "utf8");
     assert.ok(!writePermRe.test(content), `${wf} must not request write permissions`);
     assert.ok(!riskyTriggerRe.test(content), `${wf} must not use pull_request_target or workflow_run`);
-    const mTimeout = content.match(/^\s*timeout-minutes:\s*(\d+)\s*$/m);
-    assert.ok(mTimeout && Number(mTimeout[1]) >= 1 && Number(mTimeout[1]) <= 60, `${wf} must set bounded timeout-minutes (1..60)`);
-    for (const line of content.split(/\r?\n/)) {
-      if (/^\s*curl\s+/.test(line)) {
-        assert.ok(line.includes("--proto '=https'") && line.includes("--tlsv1.2"), `${wf} curl must enforce HTTPS + TLS 1.2: ${line}`);
+    const jobsSec = content.slice(content.search(/^jobs:\s*$/m));
+    const jobCount = [...jobsSec.matchAll(/^  [A-Za-z0-9_-]+:\s*$/gm)].length;
+    const timeouts = [...jobsSec.matchAll(/^\s*timeout-minutes:\s*(\d+)\s*$/gm)].map((m) => Number(m[1]));
+    assert.equal(timeouts.length, jobCount, `${wf} every job must declare timeout-minutes`);
+    assert.ok(timeouts.length >= 1 && timeouts.every((t) => t >= 1 && t <= 60), `${wf} timeout-minutes must be in 1..60`);
+    for (const step of extractWorkflowSteps(content)) {
+      if (!step.run) continue;
+      for (const line of step.run.replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
+        if (line.trim().startsWith("#")) continue;
+        if (/(?:^|[\s;&|(`])(?:\/[\w/.-]+\/)?curl\s+/.test(line)) {
+          assert.ok(line.includes("--proto '=https'") && line.includes("--tlsv1.2"), `${wf} curl must enforce HTTPS + TLS 1.2: ${line}`);
+        }
       }
     }
   }
-  // Dynamically built negative fixtures verify FORBIDDEN_PRIVATE_LEAK_PATTERNS without embedding literals in test source
   const dynSamples = [["", "ho" + "me", "alice", "repo"].join("/"), ["", "sr" + "v", "shared", "file"].join("/"), `node.ts${".net"}/api`];
-  for (const sample of dynSamples) {
-    assert.ok(FORBIDDEN_PRIVATE_LEAK_PATTERNS.some((re) => re.test(sample)), `Leak pattern failed to catch dynamic sample`);
-  }
+  for (const sample of dynSamples) assert.ok(FORBIDDEN_PRIVATE_LEAK_PATTERNS.some((re) => re.test(sample)), "Leak pattern failed on dynamic sample");
 });
 
 test("ci-node-full.yml opt-in build_provenance emits deterministic own-schema 0600 JSON, enforces S6 confinement, and rejects bad subjects/paths", () => {
@@ -2175,27 +2179,30 @@ test("ci-node-full.yml opt-in build_provenance emits deterministic own-schema 06
     const md = fs.readFileSync(sumFile, "utf8");
     assert.ok(md.includes("pudu-ci-workflows/build-provenance/v1") && !md.includes("reports/prov.json"));
 
-    // Byte-for-byte determinism across repeated runs
+    // Byte-for-byte determinism + cleanMeta redacts token-bearing metadata to "unknown"
     assert.equal(runBashScript(provStep.run, { cwd: tmp, env: baseEnv }).status, 0);
     assert.equal(fs.readFileSync(outPath, "utf8"), raw1);
+    const dirtyOut = path.join(tmp, "reports", "dirty-meta.json");
+    assert.equal(runBashScript(provStep.run, { cwd: tmp, env: { ...baseEnv, PROVENANCE_OUT: "reports/dirty-meta.json", GH_REF: `refs/heads/feat_${["ghp", "12345678901234567890"].join("_")}` } }).status, 0);
+    assert.equal(JSON.parse(fs.readFileSync(dirtyOut, "utf8")).source.ref, "unknown");
 
-    // Fail-closed exit 2: empty/missing/dup/self/symlink/traversal subjects & unsafe provenance-out/summary
-    fs.symlinkSync(outside, path.join(tmp, "linked_dir"));
-    fs.writeFileSync(path.join(outside, "ext.bin"), "ext");
-    fs.mkdirSync(path.join(tmp, "dir_target"));
-    fs.writeFileSync(path.join(tmp, "reg_file"), "x");
+    // Fail-closed exit 2: empty/missing/dup/self/symlink/traversal subjects & unsafe provenance-out/ignore-scripts/summary (0 side effects)
+    fs.symlinkSync(outside, path.join(tmp, "linked_dir")); fs.writeFileSync(path.join(outside, "ext.bin"), "ext");
+    fs.mkdirSync(path.join(tmp, "dir_target")); fs.writeFileSync(path.join(tmp, "reg_file"), "x");
     for (const ov of [
       { PROVENANCE_SUBJECTS: "" }, { PROVENANCE_SUBJECTS: " , \n " }, { PROVENANCE_SUBJECTS: "dist/missing.bin" },
       { PROVENANCE_SUBJECTS: "dist" }, { PROVENANCE_SUBJECTS: "dist/a.bin,dist/a.bin" }, { PROVENANCE_SUBJECTS: "reports/prov.json" },
       { PROVENANCE_SUBJECTS: "linked_dir/ext.bin" }, { PROVENANCE_SUBJECTS: "../outside.bin" }, { PROVENANCE_SUBJECTS: ".git/config" },
       { PROVENANCE_OUT: "../esc.json" }, { PROVENANCE_OUT: "/tmp/abs.json" }, { PROVENANCE_OUT: "linked_dir/p.json" },
-      { PROVENANCE_OUT: "reg_file/p.json" }, { PROVENANCE_OUT: "dir_target" }, { PROVENANCE_OUT: ".git/config" }, { PROVENANCE_OUT: "-flag.json" },
+      { PROVENANCE_OUT: "reg_file/p.json" }, { PROVENANCE_OUT: "dir_target" }, { PROVENANCE_OUT: ".git/config" },
+      { PROVENANCE_OUT: "-flag.json" }, { PROVENANCE_OUT: " reports/prov.json\n" }, { IGNORE_SCRIPTS: "maybe" },
     ]) {
       assert.equal(runBashScript(provStep.run, { cwd: tmp, env: { ...baseEnv, ...ov } }).status, 2, `expected exit 2 for ${JSON.stringify(ov)}`);
     }
     const sentinel = path.join(outside, "prov-sentinel.txt"); fs.writeFileSync(sentinel, "INTACT\n");
     const symSum = path.join(tmp, "sym-prov-sum.md"); fs.symlinkSync(sentinel, symSum);
-    assert.equal(runBashScript(provStep.run, { cwd: tmp, env: { ...baseEnv, GITHUB_STEP_SUMMARY: symSum } }).status, 2);
+    assert.equal(runBashScript(provStep.run, { cwd: tmp, env: { ...baseEnv, PROVENANCE_OUT: "reports/no-write-bad-sum.json", GITHUB_STEP_SUMMARY: symSum } }).status, 2);
+    assert.equal(fs.existsSync(path.join(tmp, "reports", "no-write-bad-sum.json")), false);
     assert.equal(fs.readFileSync(sentinel, "utf8"), "INTACT\n");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

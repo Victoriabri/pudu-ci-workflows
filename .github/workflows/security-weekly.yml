@@ -122,35 +122,28 @@ jobs:
             exit 2
           fi
           SARIF_TARGET=""
-          if [ -n "${GITLEAKS_SARIF_OUT}" ]; then
+          if [ -n "${GITLEAKS_SARIF_OUT:-}" ]; then
             command -v jq >/dev/null 2>&1 || { echo "::error::jq is required for gitleaks-sarif-out sanitization."; exit 2; }
             if [[ ! "${GITLEAKS_SARIF_OUT}" =~ ^[A-Za-z0-9_.][A-Za-z0-9._/-]*$ ]] || [[ "${GITLEAKS_SARIF_OUT}" == /* ]] || [[ "${GITLEAKS_SARIF_OUT}" == *".."* ]] || [[ "${GITLEAKS_SARIF_OUT}" == *"//"* ]] || [[ "${GITLEAKS_SARIF_OUT}" == */ ]] || [ "${GITLEAKS_SARIF_OUT}" = "." ]; then
-              echo "::error::Invalid gitleaks-sarif-out path (must be repo-relative without traversal, S6)."
-              exit 2
+              echo "::error::Invalid gitleaks-sarif-out path (must be repo-relative without traversal, S6)."; exit 2
             fi
-            WS_ROOT="$(realpath -e "${GITHUB_WORKSPACE:-$PWD}")"
+            WS_ROOT="$(realpath -e -- "${GITHUB_WORKSPACE:-$PWD}")"
             cur="${WS_ROOT}"
             IFS='/' read -r -a segs <<< "${GITLEAKS_SARIF_OUT}"
-            for seg in "${segs[@]}"; do
-              if [ -z "${seg}" ] || [ "${seg}" = "." ] || [ "${seg}" = ".." ] || [ "${seg}" = ".git" ]; then
-                echo "::error::Invalid path segment in gitleaks-sarif-out (S6)."
-                exit 2
-              fi
+            last_idx=$(( ${#segs[@]} - 1 ))
+            for i in "${!segs[@]}"; do
+              seg="${segs[$i]}"
+              if [ -z "${seg}" ] || [ "${seg}" = "." ] || [ "${seg}" = ".." ] || [ "${seg}" = ".git" ]; then echo "::error::Invalid path segment in gitleaks-sarif-out (S6)."; exit 2; fi
               cur="${cur}/${seg}"
-              if [ -L "${cur}" ]; then
-                echo "::error::Symlink blocked in gitleaks-sarif-out path chain (S6)."
-                exit 2
-              fi
+              if [ -L "${cur}" ]; then echo "::error::Symlink blocked in gitleaks-sarif-out path chain (S6)."; exit 2; fi
+              if [ "${i}" -lt "${last_idx}" ] && [ -e "${cur}" ] && [ ! -d "${cur}" ]; then echo "::error::Parent path is not a directory in gitleaks-sarif-out (S6)."; exit 2; fi
             done
-            if [ -e "${cur}" ] && [ ! -f "${cur}" ]; then
-              echo "::error::gitleaks-sarif-out destination must be a regular file (S6)."
-              exit 2
-            fi
+            if [ -e "${cur}" ] && [ ! -f "${cur}" ]; then echo "::error::gitleaks-sarif-out destination must be a regular file (S6)."; exit 2; fi
             SARIF_TARGET="${cur}"
           fi
           TMP_DIR="$(mktemp -d)"
           TMP_OUT=""
-          trap 'rm -rf "${TMP_DIR}" "${TMP_OUT}"' EXIT
+          trap 'rm -rf -- "${TMP_DIR}" ${TMP_OUT:+"${TMP_OUT}"}' EXIT
           TARBALL="${TMP_DIR}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
@@ -171,26 +164,24 @@ jobs:
             exit "$([ "${GL_RC}" -ne 0 ] && printf '%s' "${GL_RC}" || printf '2')"
           fi
           CLEAN_SARIF="${TMP_DIR}/gitleaks-clean.sarif"
-          jq 'if (.version != "2.1.0" or (.runs | type != "array")) then error("invalid sarif") else .runs |= map(.results |= (if . == null then [] else map(del(.message) | if (.locations | type == "array") then .locations |= map(if .physicalLocation.region then .physicalLocation.region |= del(.snippet, .contextRegion) else . end) else . end) end)) end' "${RAW_SARIF}" > "${CLEAN_SARIF}"
-          RESULTS_COUNT="$(jq -r '[.runs[].results[]?] | length' "${CLEAN_SARIF}")"
-          SARIF_PARENT="$(dirname "${SARIF_TARGET}")"
-          (umask 077 && mkdir -p "${SARIF_PARENT}")
-          REAL_PARENT="$(realpath -e "${SARIF_PARENT}")"
-          if [ "${REAL_PARENT}" != "${WS_ROOT}" ] && [[ "${REAL_PARENT}" != "${WS_ROOT}/"* ]]; then
-            echo "::error::gitleaks-sarif-out parent escaped workspace (S6)."
-            exit 2
+          SARIF_JQ='if (type != "object" or .version != "2.1.0" or (.runs | type != "array")) then error("bad") else {version:"2.1.0", runs:[.runs[] | if type != "object" then error("bad") else {tool:{driver:({name:(.tool.driver.name // error("bad")), version:(.tool.driver.version // null)} | with_entries(select(.value != null)))}, results:[((.results // []) | if type == "array" then .[] else error("bad") end) | {ruleId:(.ruleId // error("bad")), level:(.level // null), message:{text:"[redacted]"}, locations:[((.locations // []) | if type == "array" then .[] else [] end) | select(.physicalLocation.artifactLocation.uri != null) | {physicalLocation:{artifactLocation:{uri:.physicalLocation.artifactLocation.uri}, region:(if (.physicalLocation.region | type == "object") then ({startLine:(.physicalLocation.region.startLine // null), endLine:(.physicalLocation.region.endLine // null), startColumn:(.physicalLocation.region.startColumn // null), endColumn:(.physicalLocation.region.endColumn // null)} | with_entries(select(.value != null))) else {} end)}}], partialFingerprints:(if (.partialFingerprints | type == "object") then (.partialFingerprints | with_entries(select((.key | ascii_downcase) as $k | ($k != "commitsha" and $k != "email" and $k != "author" and $k != "date" and $k != "commitmessage") and (.value | type == "string")))) else {} end), suppressions:[((.suppressions // []) | if type == "array" then .[] else [] end) | if type == "object" then ({kind:(.kind // "external"), status:(.status // null), properties:(if (.properties.expires | type == "string") then {expires:.properties.expires} else {} end)} | with_entries(select(.value != null and .value != {}))) else error("bad") end]} | with_entries(select(.value != null and (.value != [] or .key == "locations") and (.value != {} or .key == "partialFingerprints")))]} end]} end'
+          if ! jq "${SARIF_JQ}" "${RAW_SARIF}" > "${CLEAN_SARIF}" 2>/dev/null; then echo "::error::Invalid or corrupt SARIF 2.1.0 report (S1/S6)."; exit 2; fi
+          RESULTS_COUNT="$(jq -r '[.runs[].results[]?] | length' "${CLEAN_SARIF}" 2>/dev/null || true)"
+          if [[ ! "${RESULTS_COUNT}" =~ ^[0-9]+$ ]]; then echo "::error::Failed to count sanitized SARIF results (S6)."; exit 2; fi
+          SARIF_PARENT="$(dirname -- "${SARIF_TARGET}")"
+          (umask 077 && mkdir -p -- "${SARIF_PARENT}")
+          REAL_PARENT="$(realpath -e -- "${SARIF_PARENT}")"
+          if [ "${REAL_PARENT}" != "${SARIF_PARENT}" ] || { [ "${REAL_PARENT}" != "${WS_ROOT}" ] && [[ "${REAL_PARENT}" != "${WS_ROOT}/"* ]]; }; then
+            echo "::error::gitleaks-sarif-out parent escaped workspace (S6)."; exit 2
           fi
           TMP_OUT="$(umask 077 && mktemp "${REAL_PARENT}/.pudu-sarif-XXXXXX.tmp")"
-          cp "${CLEAN_SARIF}" "${TMP_OUT}" && chmod 600 "${TMP_OUT}"
-          if [ -L "${SARIF_TARGET}" ] || [ -d "${SARIF_TARGET}" ]; then rm -f "${TMP_OUT}"; echo "::error::Unsafe gitleaks-sarif-out destination (S6)."; exit 2; fi
-          mv -f "${TMP_OUT}" "${SARIF_TARGET}"
-          SARIF_SHA="$(sha256sum "${SARIF_TARGET}" | awk '{print $1}')"
+          cp -- "${CLEAN_SARIF}" "${TMP_OUT}" && chmod 600 -- "${TMP_OUT}"
+          if [ -L "${SARIF_TARGET}" ] || { [ -e "${SARIF_TARGET}" ] && [ ! -f "${SARIF_TARGET}" ]; }; then echo "::error::Unsafe gitleaks-sarif-out destination (S6)."; exit 2; fi
+          mv -fT -- "${TMP_OUT}" "${SARIF_TARGET}"; TMP_OUT=""
+          SARIF_SHA="$(sha256sum -- "${SARIF_TARGET}" | awk '{print $1}')"
           echo "Gitleaks sanitized SARIF written: results=${RESULTS_COUNT}, sha256=${SARIF_SHA}"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            if [ -L "${GITHUB_STEP_SUMMARY}" ] || { [ -e "${GITHUB_STEP_SUMMARY}" ] && [ ! -f "${GITHUB_STEP_SUMMARY}" ]; }; then
-              echo "::error::GITHUB_STEP_SUMMARY must be a regular file (S6)."
-              exit 2
-            fi
+            if [ -L "${GITHUB_STEP_SUMMARY}" ] || { [ -e "${GITHUB_STEP_SUMMARY}" ] && [ ! -f "${GITHUB_STEP_SUMMARY}" ]; }; then echo "::error::GITHUB_STEP_SUMMARY must be a regular file (S6)."; exit 2; fi
             printf '### Gitleaks Sanitized SARIF (Opt-in)\n\n| Results | SHA-256 |\n| :---: | :--- |\n| `%s` | `%s` |\n\n' "${RESULTS_COUNT}" "${SARIF_SHA}" >> "${GITHUB_STEP_SUMMARY}"
           fi
           exit "${GL_RC}"
@@ -219,32 +210,25 @@ jobs:
           if [ -n "${TRIVY_SARIF_OUT:-}" ]; then
             command -v jq >/dev/null 2>&1 || { echo "::error::jq is required for trivy-sarif-out sanitization."; exit 2; }
             if [[ ! "${TRIVY_SARIF_OUT}" =~ ^[A-Za-z0-9_.][A-Za-z0-9._/-]*$ ]] || [[ "${TRIVY_SARIF_OUT}" == /* ]] || [[ "${TRIVY_SARIF_OUT}" == *".."* ]] || [[ "${TRIVY_SARIF_OUT}" == *"//"* ]] || [[ "${TRIVY_SARIF_OUT}" == */ ]] || [ "${TRIVY_SARIF_OUT}" = "." ]; then
-              echo "::error::Invalid trivy-sarif-out path (must be repo-relative without traversal, S6)."
-              exit 2
+              echo "::error::Invalid trivy-sarif-out path (must be repo-relative without traversal, S6)."; exit 2
             fi
-            WS_ROOT="$(realpath -e "${GITHUB_WORKSPACE:-$PWD}")"
+            WS_ROOT="$(realpath -e -- "${GITHUB_WORKSPACE:-$PWD}")"
             cur="${WS_ROOT}"
             IFS='/' read -r -a segs <<< "${TRIVY_SARIF_OUT}"
-            for seg in "${segs[@]}"; do
-              if [ -z "${seg}" ] || [ "${seg}" = "." ] || [ "${seg}" = ".." ] || [ "${seg}" = ".git" ]; then
-                echo "::error::Invalid path segment in trivy-sarif-out (S6)."
-                exit 2
-              fi
+            last_idx=$(( ${#segs[@]} - 1 ))
+            for i in "${!segs[@]}"; do
+              seg="${segs[$i]}"
+              if [ -z "${seg}" ] || [ "${seg}" = "." ] || [ "${seg}" = ".." ] || [ "${seg}" = ".git" ]; then echo "::error::Invalid path segment in trivy-sarif-out (S6)."; exit 2; fi
               cur="${cur}/${seg}"
-              if [ -L "${cur}" ]; then
-                echo "::error::Symlink blocked in trivy-sarif-out path chain (S6)."
-                exit 2
-              fi
+              if [ -L "${cur}" ]; then echo "::error::Symlink blocked in trivy-sarif-out path chain (S6)."; exit 2; fi
+              if [ "${i}" -lt "${last_idx}" ] && [ -e "${cur}" ] && [ ! -d "${cur}" ]; then echo "::error::Parent path is not a directory in trivy-sarif-out (S6)."; exit 2; fi
             done
-            if [ -e "${cur}" ] && [ ! -f "${cur}" ]; then
-              echo "::error::trivy-sarif-out destination must be a regular file (S6)."
-              exit 2
-            fi
+            if [ -e "${cur}" ] && [ ! -f "${cur}" ]; then echo "::error::trivy-sarif-out destination must be a regular file (S6)."; exit 2; fi
             SARIF_TARGET="${cur}"
           fi
           TMP_DIR="$(mktemp -d)"
           TMP_OUT=""
-          trap 'rm -rf "${TMP_DIR}" "${TMP_OUT}"' EXIT
+          trap 'rm -rf -- "${TMP_DIR}" ${TMP_OUT:+"${TMP_OUT}"}' EXIT
           TARBALL="${TMP_DIR}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" \
             "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
@@ -308,20 +292,21 @@ jobs:
               exit "$([ "${TRIVY_GATE_RC}" -ne 0 ] && printf '%s' "${TRIVY_GATE_RC}" || printf '2')"
             fi
             CLEAN_SARIF="${TMP_DIR}/trivy-clean.sarif"
-            jq 'if (.version != "2.1.0" or (.runs | type != "array")) then error("invalid sarif") else .runs |= map(.results |= (if . == null then [] else map(del(.message) | if (.locations | type == "array") then .locations |= map(if .physicalLocation.region then .physicalLocation.region |= del(.snippet, .contextRegion) else . end) else . end) end)) end' "${RAW_SARIF}" > "${CLEAN_SARIF}"
-            SARIF_COUNT="$(jq -r '[.runs[].results[]?] | length' "${CLEAN_SARIF}")"
-            SARIF_PARENT="$(dirname "${SARIF_TARGET}")"
-            (umask 077 && mkdir -p "${SARIF_PARENT}")
-            REAL_PARENT="$(realpath -e "${SARIF_PARENT}")"
-            if [ "${REAL_PARENT}" != "${WS_ROOT}" ] && [[ "${REAL_PARENT}" != "${WS_ROOT}/"* ]]; then
-              echo "::error::trivy-sarif-out parent escaped workspace (S6)."
-              exit 2
+            SARIF_JQ='if (type != "object" or .version != "2.1.0" or (.runs | type != "array")) then error("bad") else {version:"2.1.0", runs:[.runs[] | if type != "object" then error("bad") else {tool:{driver:({name:(.tool.driver.name // error("bad")), version:(.tool.driver.version // null)} | with_entries(select(.value != null)))}, results:[((.results // []) | if type == "array" then .[] else error("bad") end) | {ruleId:(.ruleId // error("bad")), level:(.level // null), message:{text:"[redacted]"}, locations:[((.locations // []) | if type == "array" then .[] else [] end) | select(.physicalLocation.artifactLocation.uri != null) | {physicalLocation:{artifactLocation:{uri:.physicalLocation.artifactLocation.uri}, region:(if (.physicalLocation.region | type == "object") then ({startLine:(.physicalLocation.region.startLine // null), endLine:(.physicalLocation.region.endLine // null), startColumn:(.physicalLocation.region.startColumn // null), endColumn:(.physicalLocation.region.endColumn // null)} | with_entries(select(.value != null))) else {} end)}}], partialFingerprints:(if (.partialFingerprints | type == "object") then (.partialFingerprints | with_entries(select((.key | ascii_downcase) as $k | ($k != "commitsha" and $k != "email" and $k != "author" and $k != "date" and $k != "commitmessage") and (.value | type == "string")))) else {} end), suppressions:[((.suppressions // []) | if type == "array" then .[] else [] end) | if type == "object" then ({kind:(.kind // "external"), status:(.status // null), properties:(if (.properties.expires | type == "string") then {expires:.properties.expires} else {} end)} | with_entries(select(.value != null and .value != {}))) else error("bad") end]} | with_entries(select(.value != null and (.value != [] or .key == "locations") and (.value != {} or .key == "partialFingerprints")))]} end]} end'
+            if ! jq "${SARIF_JQ}" "${RAW_SARIF}" > "${CLEAN_SARIF}" 2>/dev/null; then echo "::error::Invalid or corrupt SARIF 2.1.0 report (S1/S6)."; exit 2; fi
+            SARIF_COUNT="$(jq -r '[.runs[].results[]?] | length' "${CLEAN_SARIF}" 2>/dev/null || true)"
+            if [[ ! "${SARIF_COUNT}" =~ ^[0-9]+$ ]]; then echo "::error::Failed to count sanitized SARIF results (S6)."; exit 2; fi
+            SARIF_PARENT="$(dirname -- "${SARIF_TARGET}")"
+            (umask 077 && mkdir -p -- "${SARIF_PARENT}")
+            REAL_PARENT="$(realpath -e -- "${SARIF_PARENT}")"
+            if [ "${REAL_PARENT}" != "${SARIF_PARENT}" ] || { [ "${REAL_PARENT}" != "${WS_ROOT}" ] && [[ "${REAL_PARENT}" != "${WS_ROOT}/"* ]]; }; then
+              echo "::error::trivy-sarif-out parent escaped workspace (S6)."; exit 2
             fi
             TMP_OUT="$(umask 077 && mktemp "${REAL_PARENT}/.pudu-sarif-XXXXXX.tmp")"
-            cp "${CLEAN_SARIF}" "${TMP_OUT}" && chmod 600 "${TMP_OUT}"
-            if [ -L "${SARIF_TARGET}" ] || [ -d "${SARIF_TARGET}" ]; then rm -f "${TMP_OUT}"; echo "::error::Unsafe trivy-sarif-out destination (S6)."; exit 2; fi
-            mv -f "${TMP_OUT}" "${SARIF_TARGET}"
-            SARIF_SHA="$(sha256sum "${SARIF_TARGET}" | awk '{print $1}')"
+            cp -- "${CLEAN_SARIF}" "${TMP_OUT}" && chmod 600 -- "${TMP_OUT}"
+            if [ -L "${SARIF_TARGET}" ] || { [ -e "${SARIF_TARGET}" ] && [ ! -f "${SARIF_TARGET}" ]; }; then echo "::error::Unsafe trivy-sarif-out destination (S6)."; exit 2; fi
+            mv -fT -- "${TMP_OUT}" "${SARIF_TARGET}"; TMP_OUT=""
+            SARIF_SHA="$(sha256sum -- "${SARIF_TARGET}" | awk '{print $1}')"
             echo "Trivy sanitized SARIF written: results=${SARIF_COUNT}, sha256=${SARIF_SHA}"
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
               printf '### Trivy Sanitized SARIF (Opt-in)\n\n| Results | SHA-256 |\n| :---: | :--- |\n| `%s` | `%s` |\n\n' "${SARIF_COUNT}" "${SARIF_SHA}" >> "${GITHUB_STEP_SUMMARY}"

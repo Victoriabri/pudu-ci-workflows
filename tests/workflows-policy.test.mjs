@@ -539,6 +539,8 @@ test("workflows wire step_summary safely (unique IDs, if: always(), 0 continue-o
     "inputs.python-requirements",
     "inputs.npm-audit-dirs",
     "inputs.trivy-severity",
+    "inputs.gitleaks-sarif-out",
+    "inputs.trivy-sarif-out",
   ];
 
   for (const spec of targets) {
@@ -1927,14 +1929,15 @@ test("security-weekly.yml and ci-node-full.yml preserve blocking Trivy gate, SHA
   const fullTrivy = fullSteps.find((s) => s.id === "trivy_scan");
   assert.ok(weeklyTrivy && weeklyTrivy.run, "security-weekly.yml missing trivy_scan");
   assert.ok(fullTrivy && fullTrivy.run, "ci-node-full.yml missing trivy_scan");
-  assert.equal(weeklyTrivy.run, fullTrivy.run, "security-weekly.yml and ci-node-full.yml trivy_scan scripts must match");
+  for (const runBlock of [weeklyTrivy.run, fullTrivy.run]) {
+    assert.ok(runBlock.includes('--scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 1 --ignore-unfixed .'));
+    assert.ok(runBlock.includes('--scanners vuln --severity "HIGH,CRITICAL" --exit-code 0 --format json --output "${UNFIXED_REPORT}" .'));
+    assert.ok(runBlock.includes("Trivy Unfixed Vulnerabilities Visibility (Informational)"));
+    assert.ok(runBlock.includes('[ -L "${GITHUB_STEP_SUMMARY}" ]'));
+    assert.ok(runBlock.includes('exit "${TRIVY_GATE_RC}"'));
+  }
 
   const run = weeklyTrivy.run;
-  assert.ok(run.includes('--scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 1 --ignore-unfixed .'));
-  assert.ok(run.includes('--scanners vuln --severity "HIGH,CRITICAL" --exit-code 0 --format json --output "${UNFIXED_REPORT}" .'));
-  assert.ok(run.includes("Trivy Unfixed Vulnerabilities Visibility (Informational)"));
-  assert.ok(run.includes('[ -L "${GITHUB_STEP_SUMMARY}" ]'));
-  assert.ok(run.includes('exit "${TRIVY_GATE_RC}"'));
 
   // Execute real post-download trivy_scan logic offline with a synthetic stub trivy binary
   const marker = '"${TMP_DIR}/trivy" --version\n';
@@ -2042,6 +2045,68 @@ test("security-weekly.yml and ci-node-full.yml preserve blocking Trivy gate, SHA
     fs.symlinkSync(extTarget, symSummary);
     assert.equal(runTrivyStub({ STUB_JSON: sample, GITHUB_STEP_SUMMARY: symSummary }).status, 2);
     assert.equal(fs.readFileSync(extTarget, "utf8"), "INTACT\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("security-weekly.yml opt-in gitleaks-sarif-out & trivy-sarif-out sanitize S1 fields, enforce 0600 + S6 confinement, and preserve exit codes", () => {
+  const sec = fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8");
+  const steps = extractWorkflowSteps(sec);
+  const glRun = steps.find((s) => s.id === "gitleaks").run;
+  const trRun = steps.find((s) => s.id === "trivy_scan").run;
+  const sumRun = steps.find((s) => s.id === "step_summary").run;
+  const glMarker = '"${TMP_DIR}/gitleaks" version\n';
+  const trMarker = '"${TMP_DIR}/trivy" --version\n';
+  const mkHarness = (run, marker) => `${run.slice(0, run.indexOf('TMP_DIR="$(mktemp -d)"'))}TMP_DIR="\${STUB_TMP_DIR}"\n${run.slice(run.indexOf(marker) + marker.length)}`;
+  const glHarness = mkHarness(glRun, glMarker), trHarness = mkHarness(trRun, trMarker);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-sarif-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pudu-ci-sarif-out-"));
+  try {
+    const fakeTok = ["ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"].join("_");
+    const rawSarif = JSON.stringify({
+      version: "2.1.0",
+      runs: [{ tool: { driver: { name: "StubTool" } }, results: [{ ruleId: "github-pat", message: { text: `leaked ${fakeTok}` }, locations: [{ physicalLocation: { artifactLocation: { uri: "sample.env" }, region: { startLine: 1, snippet: { text: `TOKEN=${fakeTok}` }, contextRegion: { snippet: { text: fakeTok } } } } }] }] }],
+    });
+    const rawSarifFile = path.join(tmp, "stub.sarif");
+    fs.writeFileSync(rawSarifFile, rawSarif, { mode: 0o600 });
+    fs.writeFileSync(path.join(tmp, "gitleaks"), `#!/usr/bin/env bash\nset -euo pipefail\nout=""\nwhile [ "$#" -gt 0 ]; do if [ "$1" = "--report-path" ]; then out="$2"; shift 2; else shift; fi; done\nif [ -n "\${out}" ]; then cp "\${STUB_SARIF}" "\${out}"; fi\nexit "\${STUB_GL_RC:-0}"\n`, { mode: 0o700 });
+    fs.writeFileSync(path.join(tmp, "trivy"), `#!/usr/bin/env bash\nset -euo pipefail\nif [[ "$*" == *"--format sarif"* ]]; then\n  out=""\n  while [ "$#" -gt 0 ]; do if [ "$1" = "--output" ]; then out="$2"; shift 2; else shift; fi; done\n  cp "\${STUB_SARIF}" "\${out}"\n  exit "\${STUB_SARIF_RC:-0}"\nfi\nif [[ "$*" == *"--ignore-unfixed"* ]]; then exit "\${STUB_GATE_RC:-0}"; fi\nout=""\nwhile [ "$#" -gt 0 ]; do if [ "$1" = "--output" ]; then out="$2"; shift 2; else shift; fi; done\nprintf '{"Results":[]}\\n' > "\${out}"\nexit 0\n`, { mode: 0o700 });
+
+    // 1) Opt-in SARIF written atomically 0600 with message/snippet stripped (S1) + preserves exit 1
+    const sumFile = path.join(tmp, "summary.md");
+    const glRes = runBashScript(glHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, GITHUB_STEP_SUMMARY: sumFile, STUB_TMP_DIR: tmp, STUB_SARIF: rawSarifFile, STUB_GL_RC: "1", GITLEAKS_SHA256, GITLEAKS_SARIF_OUT: "reports/gl.sarif" } });
+    assert.equal(glRes.status, 1, glRes.stderr);
+    const glOutPath = path.join(tmp, "reports", "gl.sarif");
+    assert.equal(fs.lstatSync(glOutPath).mode & 0o777, 0o600);
+    const glRaw = fs.readFileSync(glOutPath, "utf8");
+    assert.ok(!glRaw.includes(fakeTok) && !glRaw.includes("snippet") && !glRaw.includes("message"));
+
+    const trRes = runBashScript(trHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, GITHUB_STEP_SUMMARY: sumFile, STUB_TMP_DIR: tmp, STUB_SARIF: rawSarifFile, STUB_GATE_RC: "0", TRIVY_SHA256, TRIVY_SEVERITY: "HIGH,CRITICAL", TRIVY_SARIF_OUT: "reports/trivy.sarif" } });
+    assert.equal(trRes.status, 0, trRes.stderr);
+    const trOutPath = path.join(tmp, "reports", "trivy.sarif");
+    assert.equal(fs.lstatSync(trOutPath).mode & 0o777, 0o600);
+    const trRaw = fs.readFileSync(trOutPath, "utf8");
+    assert.ok(!trRaw.includes(fakeTok) && !trRaw.includes("snippet") && !trRaw.includes("message"));
+    const sumMd = fs.readFileSync(sumFile, "utf8");
+    assert.ok(sumMd.includes("Gitleaks Sanitized SARIF") && sumMd.includes("Trivy Sanitized SARIF"));
+
+    // 2) S6 confinement rejections (exit 2) for traversal, abs, symlink chain, dir target, and flag-like path
+    fs.symlinkSync(outside, path.join(tmp, "linked_dir"));
+    fs.mkdirSync(path.join(tmp, "dir_target"));
+    for (const bad of ["../escape.sarif", "/tmp/abs.sarif", "linked_dir/out.sarif", "dir_target", "-flag.sarif", "a//b.sarif", ".", ".git/config"]) {
+      assert.equal(runBashScript(glHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, GITLEAKS_SHA256, GITLEAKS_SARIF_OUT: bad } }).status, 2, `gl bad: ${bad}`);
+      assert.equal(runBashScript(trHarness, { cwd: tmp, env: { GITHUB_WORKSPACE: tmp, STUB_TMP_DIR: tmp, TRIVY_SHA256, TRIVY_SEVERITY: "HIGH,CRITICAL", TRIVY_SARIF_OUT: bad } }).status, 2, `tr bad: ${bad}`);
+    }
+
+    // 3) step_summary renders opt-in SARIF labels without exposing raw paths
+    const sum2 = path.join(tmp, "summary2.md");
+    const rSum = runBashScript(sumRun, { cwd: tmp, env: { GITHUB_STEP_SUMMARY: sum2, JOB_STATUS: "success", CHECKOUT_OUTCOME: "success", SETUP_NODE_OUTCOME: "skipped", GITLEAKS_OUTCOME: "success", TRIVY_OUTCOME: "success", SPDX_GATE_OUTCOME: "skipped", PYTHON_REQ_OUTCOME: "skipped", NPM_AUDIT_OUTCOME: "skipped", RUN_GITLEAKS: "true", RUN_TRIVY: "true", HAS_GITLEAKS_SARIF: "true", HAS_TRIVY_SARIF: "true", HAS_LOCKFILES: "false", HAS_PYTHON_REQ: "false", RUN_NPM_AUDIT: "false" } });
+    assert.equal(rSum.status, 0, rSum.stderr);
+    const md2 = fs.readFileSync(sum2, "utf8");
+    assert.ok(md2.includes("sanitized SARIF") && !md2.includes("reports/gl.sarif"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });

@@ -79,6 +79,16 @@ on:
         required: false
         type: string
         default: "high"
+      gitleaks-sarif-out:
+        description: "Optional repo-relative path to write a sanitized SARIF 2.1.0 Gitleaks report (0600 atomic, workspace-confined)"
+        required: false
+        type: string
+        default: ""
+      trivy-sarif-out:
+        description: "Optional repo-relative path to write a sanitized SARIF 2.1.0 Trivy report (0600 atomic, workspace-confined)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -104,21 +114,86 @@ jobs:
         env:
           GITLEAKS_VERSION: "8.30.1"
           GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          GITLEAKS_SARIF_OUT: ${{ inputs.gitleaks-sarif-out }}
         run: |
           set -euo pipefail
           if [[ ! "${GITLEAKS_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::error::GITLEAKS_SHA256 must be a verified 64-char hex SHA-256 checksum."
             exit 2
           fi
+          SARIF_TARGET=""
+          if [ -n "${GITLEAKS_SARIF_OUT}" ]; then
+            command -v jq >/dev/null 2>&1 || { echo "::error::jq is required for gitleaks-sarif-out sanitization."; exit 2; }
+            if [[ ! "${GITLEAKS_SARIF_OUT}" =~ ^[A-Za-z0-9_.][A-Za-z0-9._/-]*$ ]] || [[ "${GITLEAKS_SARIF_OUT}" == /* ]] || [[ "${GITLEAKS_SARIF_OUT}" == *".."* ]] || [[ "${GITLEAKS_SARIF_OUT}" == *"//"* ]] || [[ "${GITLEAKS_SARIF_OUT}" == */ ]] || [ "${GITLEAKS_SARIF_OUT}" = "." ]; then
+              echo "::error::Invalid gitleaks-sarif-out path (must be repo-relative without traversal, S6)."
+              exit 2
+            fi
+            WS_ROOT="$(realpath -e "${GITHUB_WORKSPACE:-$PWD}")"
+            cur="${WS_ROOT}"
+            IFS='/' read -r -a segs <<< "${GITLEAKS_SARIF_OUT}"
+            for seg in "${segs[@]}"; do
+              if [ -z "${seg}" ] || [ "${seg}" = "." ] || [ "${seg}" = ".." ] || [ "${seg}" = ".git" ]; then
+                echo "::error::Invalid path segment in gitleaks-sarif-out (S6)."
+                exit 2
+              fi
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in gitleaks-sarif-out path chain (S6)."
+                exit 2
+              fi
+            done
+            if [ -e "${cur}" ] && [ ! -f "${cur}" ]; then
+              echo "::error::gitleaks-sarif-out destination must be a regular file (S6)."
+              exit 2
+            fi
+            SARIF_TARGET="${cur}"
+          fi
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TMP_OUT=""
+          trap 'rm -rf "${TMP_DIR}" "${TMP_OUT}"' EXIT
           TARBALL="${TMP_DIR}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  ${TARBALL}" | sha256sum -c -
           tar --no-same-owner -xzf "${TARBALL}" -C "${TMP_DIR}" gitleaks
           "${TMP_DIR}/gitleaks" version
-          "${TMP_DIR}/gitleaks" detect --source . --verbose --redact --no-banner
+          if [ -z "${SARIF_TARGET}" ]; then
+            "${TMP_DIR}/gitleaks" detect --source . --verbose --redact --no-banner
+            exit 0
+          fi
+          RAW_SARIF="${TMP_DIR}/gitleaks-raw.sarif"
+          set +e
+          "${TMP_DIR}/gitleaks" detect --source . --verbose --redact --no-banner --report-format sarif --report-path "${RAW_SARIF}"
+          GL_RC=$?
+          set -e
+          if [ ! -f "${RAW_SARIF}" ]; then
+            echo "::error::Gitleaks did not produce SARIF report (exit ${GL_RC})."
+            exit "$([ "${GL_RC}" -ne 0 ] && printf '%s' "${GL_RC}" || printf '2')"
+          fi
+          CLEAN_SARIF="${TMP_DIR}/gitleaks-clean.sarif"
+          jq 'if (.version != "2.1.0" or (.runs | type != "array")) then error("invalid sarif") else .runs |= map(.results |= (if . == null then [] else map(del(.message) | if (.locations | type == "array") then .locations |= map(if .physicalLocation.region then .physicalLocation.region |= del(.snippet, .contextRegion) else . end) else . end) end)) end' "${RAW_SARIF}" > "${CLEAN_SARIF}"
+          RESULTS_COUNT="$(jq -r '[.runs[].results[]?] | length' "${CLEAN_SARIF}")"
+          SARIF_PARENT="$(dirname "${SARIF_TARGET}")"
+          (umask 077 && mkdir -p "${SARIF_PARENT}")
+          REAL_PARENT="$(realpath -e "${SARIF_PARENT}")"
+          if [ "${REAL_PARENT}" != "${WS_ROOT}" ] && [[ "${REAL_PARENT}" != "${WS_ROOT}/"* ]]; then
+            echo "::error::gitleaks-sarif-out parent escaped workspace (S6)."
+            exit 2
+          fi
+          TMP_OUT="$(umask 077 && mktemp "${REAL_PARENT}/.pudu-sarif-XXXXXX.tmp")"
+          cp "${CLEAN_SARIF}" "${TMP_OUT}" && chmod 600 "${TMP_OUT}"
+          if [ -L "${SARIF_TARGET}" ] || [ -d "${SARIF_TARGET}" ]; then rm -f "${TMP_OUT}"; echo "::error::Unsafe gitleaks-sarif-out destination (S6)."; exit 2; fi
+          mv -f "${TMP_OUT}" "${SARIF_TARGET}"
+          SARIF_SHA="$(sha256sum "${SARIF_TARGET}" | awk '{print $1}')"
+          echo "Gitleaks sanitized SARIF written: results=${RESULTS_COUNT}, sha256=${SARIF_SHA}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            if [ -L "${GITHUB_STEP_SUMMARY}" ] || { [ -e "${GITHUB_STEP_SUMMARY}" ] && [ ! -f "${GITHUB_STEP_SUMMARY}" ]; }; then
+              echo "::error::GITHUB_STEP_SUMMARY must be a regular file (S6)."
+              exit 2
+            fi
+            printf '### Gitleaks Sanitized SARIF (Opt-in)\n\n| Results | SHA-256 |\n| :---: | :--- |\n| `%s` | `%s` |\n\n' "${RESULTS_COUNT}" "${SARIF_SHA}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${GL_RC}"
 
       - name: Scan filesystem with Trivy CLI (SHA-256 verified, CI-only)
         id: trivy_scan
@@ -129,6 +204,7 @@ jobs:
           TRIVY_VERSION: "0.77.0"
           TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
           TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
+          TRIVY_SARIF_OUT: ${{ inputs.trivy-sarif-out }}
         run: |
           set -euo pipefail
           if [ "${TRIVY_SHA256}" = "REPLACE_WITH_VERIFIED_SHA256" ] || [[ ! "${TRIVY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
@@ -139,8 +215,36 @@ jobs:
             echo "::error::Invalid trivy-severity input."
             exit 2
           fi
+          SARIF_TARGET=""
+          if [ -n "${TRIVY_SARIF_OUT:-}" ]; then
+            command -v jq >/dev/null 2>&1 || { echo "::error::jq is required for trivy-sarif-out sanitization."; exit 2; }
+            if [[ ! "${TRIVY_SARIF_OUT}" =~ ^[A-Za-z0-9_.][A-Za-z0-9._/-]*$ ]] || [[ "${TRIVY_SARIF_OUT}" == /* ]] || [[ "${TRIVY_SARIF_OUT}" == *".."* ]] || [[ "${TRIVY_SARIF_OUT}" == *"//"* ]] || [[ "${TRIVY_SARIF_OUT}" == */ ]] || [ "${TRIVY_SARIF_OUT}" = "." ]; then
+              echo "::error::Invalid trivy-sarif-out path (must be repo-relative without traversal, S6)."
+              exit 2
+            fi
+            WS_ROOT="$(realpath -e "${GITHUB_WORKSPACE:-$PWD}")"
+            cur="${WS_ROOT}"
+            IFS='/' read -r -a segs <<< "${TRIVY_SARIF_OUT}"
+            for seg in "${segs[@]}"; do
+              if [ -z "${seg}" ] || [ "${seg}" = "." ] || [ "${seg}" = ".." ] || [ "${seg}" = ".git" ]; then
+                echo "::error::Invalid path segment in trivy-sarif-out (S6)."
+                exit 2
+              fi
+              cur="${cur}/${seg}"
+              if [ -L "${cur}" ]; then
+                echo "::error::Symlink blocked in trivy-sarif-out path chain (S6)."
+                exit 2
+              fi
+            done
+            if [ -e "${cur}" ] && [ ! -f "${cur}" ]; then
+              echo "::error::trivy-sarif-out destination must be a regular file (S6)."
+              exit 2
+            fi
+            SARIF_TARGET="${cur}"
+          fi
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TMP_OUT=""
+          trap 'rm -rf "${TMP_DIR}" "${TMP_OUT}"' EXIT
           TARBALL="${TMP_DIR}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           curl --proto '=https' --tlsv1.2 -fsSL -o "${TARBALL}" \
             "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
@@ -192,6 +296,36 @@ jobs:
               printf '| **Unfixed `HIGH`** | `%s` | Informational (blocking scan uses `--ignore-unfixed`) |\n' "${UNFIXED_HIGH}"
               printf '| **Unfixed Total (`HIGH,CRITICAL`)** | `%s` | Blocking gate (`%s`): `%s` |\n\n' "${UNFIXED_TOTAL}" "${TRIVY_SEVERITY}" "${GATE_LABEL}"
             } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          if [ -n "${SARIF_TARGET}" ]; then
+            RAW_SARIF="${TMP_DIR}/trivy-raw.sarif"
+            set +e
+            "${TMP_DIR}/trivy" fs --scanners vuln,secret --severity "${TRIVY_SEVERITY}" --exit-code 0 --ignore-unfixed --format sarif --output "${RAW_SARIF}" .
+            TRIVY_SARIF_RC=$?
+            set -e
+            if [ "${TRIVY_SARIF_RC}" -ne 0 ] || [ ! -f "${RAW_SARIF}" ]; then
+              echo "::error::Trivy SARIF generation failed (exit ${TRIVY_SARIF_RC})."
+              exit "$([ "${TRIVY_GATE_RC}" -ne 0 ] && printf '%s' "${TRIVY_GATE_RC}" || printf '2')"
+            fi
+            CLEAN_SARIF="${TMP_DIR}/trivy-clean.sarif"
+            jq 'if (.version != "2.1.0" or (.runs | type != "array")) then error("invalid sarif") else .runs |= map(.results |= (if . == null then [] else map(del(.message) | if (.locations | type == "array") then .locations |= map(if .physicalLocation.region then .physicalLocation.region |= del(.snippet, .contextRegion) else . end) else . end) end)) end' "${RAW_SARIF}" > "${CLEAN_SARIF}"
+            SARIF_COUNT="$(jq -r '[.runs[].results[]?] | length' "${CLEAN_SARIF}")"
+            SARIF_PARENT="$(dirname "${SARIF_TARGET}")"
+            (umask 077 && mkdir -p "${SARIF_PARENT}")
+            REAL_PARENT="$(realpath -e "${SARIF_PARENT}")"
+            if [ "${REAL_PARENT}" != "${WS_ROOT}" ] && [[ "${REAL_PARENT}" != "${WS_ROOT}/"* ]]; then
+              echo "::error::trivy-sarif-out parent escaped workspace (S6)."
+              exit 2
+            fi
+            TMP_OUT="$(umask 077 && mktemp "${REAL_PARENT}/.pudu-sarif-XXXXXX.tmp")"
+            cp "${CLEAN_SARIF}" "${TMP_OUT}" && chmod 600 "${TMP_OUT}"
+            if [ -L "${SARIF_TARGET}" ] || [ -d "${SARIF_TARGET}" ]; then rm -f "${TMP_OUT}"; echo "::error::Unsafe trivy-sarif-out destination (S6)."; exit 2; fi
+            mv -f "${TMP_OUT}" "${SARIF_TARGET}"
+            SARIF_SHA="$(sha256sum "${SARIF_TARGET}" | awk '{print $1}')"
+            echo "Trivy sanitized SARIF written: results=${SARIF_COUNT}, sha256=${SARIF_SHA}"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '### Trivy Sanitized SARIF (Opt-in)\n\n| Results | SHA-256 |\n| :---: | :--- |\n| `%s` | `%s` |\n\n' "${SARIF_COUNT}" "${SARIF_SHA}" >> "${GITHUB_STEP_SUMMARY}"
+            fi
           fi
           exit "${TRIVY_GATE_RC}"
 
@@ -1681,6 +1815,8 @@ jobs:
           NPM_AUDIT_OUTCOME: ${{ steps.npm_audit.outcome }}
           RUN_GITLEAKS: ${{ inputs.run-gitleaks }}
           RUN_TRIVY: ${{ inputs.run-trivy }}
+          HAS_GITLEAKS_SARIF: ${{ inputs.gitleaks-sarif-out != '' }}
+          HAS_TRIVY_SARIF: ${{ inputs.trivy-sarif-out != '' }}
           HAS_LOCKFILES: ${{ inputs.lockfiles != '' }}
           HAS_PYTHON_REQ: ${{ inputs.python-requirements != '' }}
           RUN_NPM_AUDIT: ${{ inputs.run-npm-audit }}
@@ -1731,8 +1867,8 @@ jobs:
             fi
             printf '| Gate | Status | Details |\n'
             printf '| :--- | :---: | :--- |\n'
-            printf '| **Gitleaks** | %s | %s |\n' "$(badge_for "${gitleaks_st}")" "$(gate_detail "${RUN_GITLEAKS:-}" "${gitleaks_st}" "SHA-256 verified CLI")"
-            printf '| **Trivy FS** | %s | %s |\n' "$(badge_for "${trivy_st}")" "$(gate_detail "${RUN_TRIVY:-}" "${trivy_st}" "Blocking --ignore-unfixed + unfixed summary")"
+            printf '| **Gitleaks** | %s | %s |\n' "$(badge_for "${gitleaks_st}")" "$(gate_detail "${RUN_GITLEAKS:-}" "${gitleaks_st}" "$([ "${HAS_GITLEAKS_SARIF:-}" = "true" ] && printf 'SHA-256 verified CLI (+ sanitized SARIF)' || printf 'SHA-256 verified CLI')")"
+            printf '| **Trivy FS** | %s | %s |\n' "$(badge_for "${trivy_st}")" "$(gate_detail "${RUN_TRIVY:-}" "${trivy_st}" "$([ "${HAS_TRIVY_SARIF:-}" = "true" ] && printf 'Blocking --ignore-unfixed + unfixed & sanitized SARIF' || printf 'Blocking --ignore-unfixed + unfixed summary')")"
             printf '| **SPDX Gate** | %s | %s |\n' "$(badge_for "${spdx_st}")" "$(gate_detail "${HAS_LOCKFILES:-}" "${spdx_st}" "Lockfile policy (fail-closed)")"
             printf '| **Python Requirements** | %s | %s |\n' "$(badge_for "${pyreq_st}")" "${pyreq_detail}"
             printf '| **npm audit** | %s | %s |\n\n' "$(badge_for "${audit_st}")" "$(gate_detail "${RUN_NPM_AUDIT:-}" "${audit_st}" "Production audit")"

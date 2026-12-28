@@ -8,11 +8,11 @@ This document records the immutable commit pins, binary SHA-256 checksums, upstr
 
 All four reusable workflows pin third-party GitHub Actions to immutable 40-character commit SHAs (never mutable tags like `@v7` or `@main`), updated to Node 24 majors and verified on **`2026-12-27`**:
 
-| Action | Tag | Pinned SHA-40 (`2026-12-27`) |
-| :--- | :---: | :--- |
-| `actions/checkout` | `v7.0.1` | `3d3c42e5aac5ba805825da76410c181273ba90b1` |
-| `actions/setup-node` | `v7.2.0` | `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce` |
-| `actions/cache` | `v6.1.0` | `55cc8345863c7cc4c66a329aec7e433d2d1c52a9` |
+| Action | Tag | Pinned SHA-40 (`2026-12-27`) | Upstream LICENSE (Verified 2026-12-28) |
+| :--- | :---: | :--- | :---: |
+| `actions/checkout` | `v7.0.1` | `3d3c42e5aac5ba805825da76410c181273ba90b1` | **`MIT`** |
+| `actions/setup-node` | `v7.2.0` | `8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce` | **`MIT`** |
+| `actions/cache` | `v6.1.0` | `55cc8345863c7cc4c66a329aec7e433d2d1c52a9` | **`MIT`** |
 
 ### Re-Verifying or Rotating Action Pins
 

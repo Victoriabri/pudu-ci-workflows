@@ -14,12 +14,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const WORKFLOWS_DIR = path.join(REPO_ROOT, ".github", "workflows");
 
-const EXPECTED_WORKFLOWS = [
+const REUSABLE_WORKFLOWS = [
   "ci-node-fast.yml",
   "ci-node-full.yml",
   "ci-governance-generic.yml",
   "security-weekly.yml",
 ];
+
+const SELF_CI_WORKFLOWS = ["ci.yml"];
+
+const EXPECTED_WORKFLOWS = [...REUSABLE_WORKFLOWS, ...SELF_CI_WORKFLOWS];
 
 const ALLOWED_ACTION_PINS = new Set([
   "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -42,14 +46,19 @@ const FORBIDDEN_WORKFLOW_EXEC_PATTERNS = [
   /^\s*[^#\n]*curl\s+[^|\n]*\|\s*(?:ba)?sh/im,
 ];
 
-test("all 4 reusable workflows exist, have SPDX MIT, workflow_call, contents:read, persist-credentials:false, pinned SHA-40, and zero ${{ in run:", () => {
+test("all 4 reusable workflows + self-CI exist, have SPDX MIT, valid triggers, contents:read, persist-credentials:false, pinned SHA-40, and zero ${{ in run:", () => {
   const files = fs.readdirSync(WORKFLOWS_DIR).filter((f) => f.endsWith(".yml")).sort();
   assert.deepEqual(files, [...EXPECTED_WORKFLOWS].sort());
 
   for (const file of files) {
     const content = fs.readFileSync(path.join(WORKFLOWS_DIR, file), "utf8");
     assert.match(content, /^# SPDX-License-Identifier: MIT/m, `${file} missing SPDX MIT`);
-    assert.match(content, /^\s*workflow_call:/m, `${file} must be workflow_call`);
+    if (REUSABLE_WORKFLOWS.includes(file)) {
+      assert.match(content, /^\s*workflow_call:/m, `${file} must be workflow_call`);
+    } else {
+      assert.match(content, /^\s*pull_request:/m, `${file} must trigger on pull_request`);
+      assert.match(content, /^\s*push:/m, `${file} must trigger on push`);
+    }
     assert.match(content, /^permissions:\n\s+contents:\s+read/m, `${file} must enforce contents: read`);
     assert.match(content, /persist-credentials:\s*false/, `${file} must set persist-credentials: false on checkout`);
     assert.ok(!content.includes("\t"), `${file} must not contain raw tab characters in YAML`);
@@ -251,20 +260,23 @@ test("YAML workflow files parse cleanly with strict YAML parser (zero silent ski
     fs.writeFileSync(
       pyChecker,
       [
-        "import glob, sys",
+        "import glob, os, sys",
         "try:",
         "    import yaml",
         "except ImportError:",
         "    print('PYYAML_UNAVAILABLE')",
         "    sys.exit(3)",
         "paths = sorted(glob.glob(sys.argv[1] + '/*.yml'))",
-        "assert len(paths) == 4, f'expected 4 workflows, got {len(paths)}'",
+        "assert len(paths) == 5, f'expected 5 workflows, got {len(paths)}'",
         "for p in paths:",
         "    with open(p, 'r', encoding='utf-8') as f:",
         "        doc = yaml.safe_load(f)",
         "    assert isinstance(doc, dict), f'not a mapping: {p}'",
         "    on_val = doc.get('on', doc.get(True))",
-        "    assert isinstance(on_val, dict) and 'workflow_call' in on_val, f'missing workflow_call: {p}'",
+        "    if os.path.basename(p) == 'ci.yml':",
+        "        assert isinstance(on_val, dict) and 'pull_request' in on_val and 'push' in on_val, f'bad self-ci triggers: {p}'",
+        "    else:",
+        "        assert isinstance(on_val, dict) and 'workflow_call' in on_val, f'missing workflow_call: {p}'",
         "    assert doc.get('permissions') == {'contents': 'read'}, f'bad permissions: {p}'",
         "    assert 'jobs' in doc and isinstance(doc['jobs'], dict) and len(doc['jobs']) >= 1, f'missing jobs: {p}'",
         "    print('YAML_OK:' + p)",
@@ -275,12 +287,16 @@ test("YAML workflow files parse cleanly with strict YAML parser (zero silent ski
       [
         "require 'yaml'",
         "paths = Dir.glob(File.join(ARGV[0], '*.yml')).sort",
-        "raise \"expected 4 workflows, got #{paths.length}\" unless paths.length == 4",
+        "raise \"expected 5 workflows, got #{paths.length}\" unless paths.length == 5",
         "paths.each do |p|",
         "  doc = YAML.safe_load(File.read(p), aliases: false)",
         "  raise \"not a mapping: #{p}\" unless doc.is_a?(Hash)",
         "  on_val = doc['on'] || doc[true]",
-        "  raise \"missing workflow_call: #{p}\" unless on_val.is_a?(Hash) && on_val.key?('workflow_call')",
+        "  if File.basename(p) == 'ci.yml'",
+        "    raise \"bad self-ci triggers: #{p}\" unless on_val.is_a?(Hash) && on_val.key?('pull_request') && on_val.key?('push')",
+        "  else",
+        "    raise \"missing workflow_call: #{p}\" unless on_val.is_a?(Hash) && on_val.key?('workflow_call')",
+        "  end",
         "  raise \"bad permissions: #{p}\" unless doc['permissions'] == { 'contents' => 'read' }",
         "  raise \"missing jobs: #{p}\" unless doc['jobs'].is_a?(Hash) && !doc['jobs'].empty?",
         "  puts 'YAML_OK:' + p",
@@ -314,7 +330,7 @@ test("YAML workflow files parse cleanly with strict YAML parser (zero silent ski
       }
     }
     const okCount = out.split(/\r?\n/).filter((l) => l.startsWith("YAML_OK:")).length;
-    assert.equal(okCount, 4, `expected 4 YAML_OK lines via ${parsedWith}, got ${okCount}`);
+    assert.equal(okCount, EXPECTED_WORKFLOWS.length, `expected ${EXPECTED_WORKFLOWS.length} YAML_OK lines via ${parsedWith}, got ${okCount}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

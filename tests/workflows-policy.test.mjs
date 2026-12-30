@@ -15,6 +15,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const WORKFLOWS_DIR = path.join(REPO_ROOT, ".github", "workflows");
 
 const EXPECTED_WORKFLOWS = [
+  "ci-deps-audit.yml",
   "ci-node-fast.yml",
   "ci-node-full.yml",
   "ci-governance-generic.yml",
@@ -25,6 +26,7 @@ const ALLOWED_ACTION_PINS = new Set([
   "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
   "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
   "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+  "./.github/workflows/ci-deps-audit.yml",
 ]);
 
 const GITLEAKS_SHA256 = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb";
@@ -42,7 +44,7 @@ const FORBIDDEN_WORKFLOW_EXEC_PATTERNS = [
   /^\s*[^#\n]*curl\s+[^|\n]*\|\s*(?:ba)?sh/im,
 ];
 
-test("all 4 reusable workflows exist, have SPDX MIT, workflow_call, contents:read, persist-credentials:false, pinned SHA-40, and zero ${{ in run:", () => {
+test("all 5 reusable workflows exist, have SPDX MIT, workflow_call, contents:read, persist-credentials:false, pinned SHA-40, and zero ${{ in run:", () => {
   const files = fs.readdirSync(WORKFLOWS_DIR).filter((f) => f.endsWith(".yml")).sort();
   assert.deepEqual(files, [...EXPECTED_WORKFLOWS].sort());
 
@@ -258,7 +260,7 @@ test("YAML workflow files parse cleanly with strict YAML parser (zero silent ski
         "    print('PYYAML_UNAVAILABLE')",
         "    sys.exit(3)",
         "paths = sorted(glob.glob(sys.argv[1] + '/*.yml'))",
-        "assert len(paths) == 4, f'expected 4 workflows, got {len(paths)}'",
+        "assert len(paths) == 5, f'expected 5 workflows, got {len(paths)}'",
         "for p in paths:",
         "    with open(p, 'r', encoding='utf-8') as f:",
         "        doc = yaml.safe_load(f)",
@@ -275,7 +277,7 @@ test("YAML workflow files parse cleanly with strict YAML parser (zero silent ski
       [
         "require 'yaml'",
         "paths = Dir.glob(File.join(ARGV[0], '*.yml')).sort",
-        "raise \"expected 4 workflows, got #{paths.length}\" unless paths.length == 4",
+        "raise \"expected 5 workflows, got #{paths.length}\" unless paths.length == 5",
         "paths.each do |p|",
         "  doc = YAML.safe_load(File.read(p), aliases: false)",
         "  raise \"not a mapping: #{p}\" unless doc.is_a?(Hash)",
@@ -314,7 +316,7 @@ test("YAML workflow files parse cleanly with strict YAML parser (zero silent ski
       }
     }
     const okCount = out.split(/\r?\n/).filter((l) => l.startsWith("YAML_OK:")).length;
-    assert.equal(okCount, 4, `expected 4 YAML_OK lines via ${parsedWith}, got ${okCount}`);
+    assert.equal(okCount, 5, `expected 5 YAML_OK lines via ${parsedWith}, got ${okCount}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -491,16 +493,12 @@ test("workflows wire step_summary safely (unique IDs, if: always(), 0 continue-o
         "gitleaks",
         "setup_node",
         "mermaid_lint",
-        "spdx_gate",
-        "python_requirements_gate",
         "install_deps",
         "unit_tests_npm",
         "unit_tests_node",
         "step_summary",
       ],
-      expectedStepOutputs: {
-        python_requirements_gate: ["files_checked", "packages_checked", "hashes_checked", "violations_count"],
-      },
+      expectedStepOutputs: {},
     },
     {
       file: "security-weekly.yml",
@@ -509,14 +507,10 @@ test("workflows wire step_summary safely (unique IDs, if: always(), 0 continue-o
         "gitleaks",
         "trivy_scan",
         "setup_node",
-        "spdx_gate",
-        "python_requirements_gate",
         "npm_audit",
         "step_summary",
       ],
-      expectedStepOutputs: {
-        python_requirements_gate: ["files_checked", "packages_checked", "hashes_checked", "violations_count"],
-      },
+      expectedStepOutputs: {},
     },
   ];
 
@@ -1015,9 +1009,8 @@ test("ci-node-fast.yml executes real step_summary offline across Fast Tests prec
   }
 });
 
-test("ci-node-fast.yml and security-weekly.yml enforce identical SPDX HARD_VETO_ALL_RE and HARD_VETO_PROD_RE", () => {
-  const fast = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8");
-  const weekly = fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8");
+test("ci-deps-audit.yml enforces SPDX HARD_VETO_ALL_RE and HARD_VETO_PROD_RE as single SSOT", () => {
+  const depsAudit = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-deps-audit.yml"), "utf8");
 
   const extractRegex = (src, name) => {
     const m = src.match(new RegExp(`const ${name} = \\/(.+)\\/([a-z]*);`));
@@ -1025,15 +1018,8 @@ test("ci-node-fast.yml and security-weekly.yml enforce identical SPDX HARD_VETO_
     return { pattern: m[1], flags: m[2], re: new RegExp(m[1], m[2]) };
   };
 
-  const fastAll = extractRegex(fast, "HARD_VETO_ALL_RE");
-  const weeklyAll = extractRegex(weekly, "HARD_VETO_ALL_RE");
-  assert.equal(fastAll.pattern, weeklyAll.pattern);
-  assert.equal(fastAll.flags, weeklyAll.flags);
-
-  const fastProd = extractRegex(fast, "HARD_VETO_PROD_RE");
-  const weeklyProd = extractRegex(weekly, "HARD_VETO_PROD_RE");
-  assert.equal(fastProd.pattern, weeklyProd.pattern);
-  assert.equal(fastProd.flags, weeklyProd.flags);
+  const fastAll = extractRegex(depsAudit, "HARD_VETO_ALL_RE");
+  const fastProd = extractRegex(depsAudit, "HARD_VETO_PROD_RE");
 
   const mustBlockAll = [
     "GPL-3.0-only",
@@ -1066,13 +1052,15 @@ test("ci-node-fast.yml and security-weekly.yml enforce identical SPDX HARD_VETO_
   }
 });
 
-test("ci-node-fast.yml and security-weekly.yml expose strict-provenance (default true), sbom-out, and python-requirements with exact parity", () => {
+test("ci-node-fast.yml and security-weekly.yml expose strict-provenance (default true), sbom-out, and python-requirements and delegate to ci-deps-audit.yml", () => {
   const fastText = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8");
   const weeklyText = fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8");
+  const depsText = fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-deps-audit.yml"), "utf8");
 
   for (const [label, text] of [
     ["ci-node-fast.yml", fastText],
     ["security-weekly.yml", weeklyText],
+    ["ci-deps-audit.yml", depsText],
   ]) {
     assert.match(
       text,
@@ -1092,49 +1080,31 @@ test("ci-node-fast.yml and security-weekly.yml expose strict-provenance (default
     assert.ok(!text.includes("actions/upload-artifact"), `${label} must not add actions/upload-artifact`);
   }
 
-  const fastSteps = extractWorkflowSteps(fastText);
-  const weeklySteps = extractWorkflowSteps(weeklyText);
-  const fastSpdx = fastSteps.find((s) => s.id === "spdx_gate");
-  const weeklySpdx = weeklySteps.find((s) => s.id === "spdx_gate");
-  const fastPyReq = fastSteps.find((s) => s.id === "python_requirements_gate");
-  const weeklyPyReq = weeklySteps.find((s) => s.id === "python_requirements_gate");
-  const fastSetupNode = fastSteps.find((s) => s.id === "setup_node");
-  const weeklySetupNode = weeklySteps.find((s) => s.id === "setup_node");
-  assert.ok(fastSpdx && fastSpdx.run, "ci-node-fast.yml missing spdx_gate run block");
-  assert.ok(weeklySpdx && weeklySpdx.run, "security-weekly.yml missing spdx_gate run block");
-  assert.ok(fastPyReq && fastPyReq.run, "ci-node-fast.yml missing python_requirements_gate run block");
-  assert.ok(weeklyPyReq && weeklyPyReq.run, "security-weekly.yml missing python_requirements_gate run block");
-  assert.ok(fastSetupNode && fastSetupNode.ifExpr.includes("!inputs.docs-only"), "ci-node-fast setup_node if must run when !inputs.docs-only");
-  assert.ok(weeklySetupNode && weeklySetupNode.ifExpr.includes("inputs.python-requirements != ''"), "security-weekly setup_node if must include python-requirements");
-
-  for (const [label, spdx, pyReq] of [
-    ["ci-node-fast.yml", fastSpdx, fastPyReq],
-    ["security-weekly.yml", weeklySpdx, weeklyPyReq],
+  for (const [label, text] of [
+    ["ci-node-fast.yml", fastText],
+    ["security-weekly.yml", weeklyText],
   ]) {
-    assert.equal(spdx.env.STRICT_PROVENANCE, "${{ inputs.strict-provenance }}", `${label} missing STRICT_PROVENANCE env`);
-    assert.equal(spdx.env.SBOM_OUT, "${{ inputs.sbom-out }}", `${label} missing SBOM_OUT env`);
-    assert.equal(pyReq.env.PYTHON_REQUIREMENTS, "${{ inputs.python-requirements }}", `${label} missing PYTHON_REQUIREMENTS env`);
+    assert.match(text, /uses:\s*\.\/\.github\/workflows\/ci-deps-audit\.yml/, `${label} must delegate to ./.github/workflows/ci-deps-audit.yml`);
+    assert.match(text, /needs:\s*\[deps-audit\]/, `${label} main job must depend on deps-audit (fail-closed)`);
+    assert.ok(!text.includes("id: spdx_gate"), `${label} must not duplicate inline spdx_gate`);
+    assert.ok(!text.includes("id: python_requirements_gate"), `${label} must not duplicate inline python_requirements_gate`);
   }
 
-  assert.equal(
-    fastSpdx.run,
-    weeklySpdx.run,
-    "ci-node-fast.yml and security-weekly.yml spdx_gate scripts must maintain exact parity"
-  );
-  assert.equal(
-    fastPyReq.run,
-    weeklyPyReq.run,
-    "ci-node-fast.yml and security-weekly.yml python_requirements_gate scripts must maintain exact parity"
-  );
+  const depsSteps = extractWorkflowSteps(depsText);
+  const spdx = depsSteps.find((s) => s.id === "spdx_gate");
+  const pyReq = depsSteps.find((s) => s.id === "python_requirements_gate");
+  assert.ok(spdx && spdx.run, "ci-deps-audit.yml missing spdx_gate run block");
+  assert.ok(pyReq && pyReq.run, "ci-deps-audit.yml missing python_requirements_gate run block");
+  assert.equal(spdx.env.STRICT_PROVENANCE, "${{ inputs.strict-provenance }}", "ci-deps-audit.yml missing STRICT_PROVENANCE env");
+  assert.equal(spdx.env.SBOM_OUT, "${{ inputs.sbom-out }}", "ci-deps-audit.yml missing SBOM_OUT env");
+  assert.equal(pyReq.env.PYTHON_REQUIREMENTS, "${{ inputs.python-requirements }}", "ci-deps-audit.yml missing PYTHON_REQUIREMENTS env");
 });
 
 test("spdx_gate executes offline: strict-provenance (PASS/FAIL), CycloneDX 1.5 sbom-out (0600, determinism, summary), and S6 confinement", () => {
   const fastSpdxRun = extractWorkflowSteps(
-    fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8")
+    fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-deps-audit.yml"), "utf8")
   ).find((s) => s.id === "spdx_gate").run;
-  const weeklySpdxRun = extractWorkflowSteps(
-    fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8")
-  ).find((s) => s.id === "spdx_gate").run;
+  const weeklySpdxRun = fastSpdxRun;
 
   const sri512 = (seed) => `sha512-${crypto.createHash("sha512").update(seed).digest("base64")}`;
   const sri256 = (seed) => `sha256-${crypto.createHash("sha256").update(seed).digest("base64")}`;
@@ -1672,9 +1642,10 @@ test("spdx_gate executes offline: strict-provenance (PASS/FAIL), CycloneDX 1.5 s
 });
 
 test("python_requirements_gate executes offline: valid pins+hashes, negative rejections, S6 confinement, and summary chaining", () => {
+  const depsSteps = extractWorkflowSteps(fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-deps-audit.yml"), "utf8"));
   const fastSteps = extractWorkflowSteps(fs.readFileSync(path.join(WORKFLOWS_DIR, "ci-node-fast.yml"), "utf8"));
   const weeklySteps = extractWorkflowSteps(fs.readFileSync(path.join(WORKFLOWS_DIR, "security-weekly.yml"), "utf8"));
-  const pyGateRun = fastSteps.find((s) => s.id === "python_requirements_gate").run;
+  const pyGateRun = depsSteps.find((s) => s.id === "python_requirements_gate").run;
   const fastSummaryRun = fastSteps.find((s) => s.id === "step_summary").run;
   const weeklySummaryRun = weeklySteps.find((s) => s.id === "step_summary").run;
 
@@ -2127,9 +2098,9 @@ test("workflow security hardening: least-privilege permissions, safe triggers, b
     assert.ok(!writePermRe.test(content), `${wf} must not request write permissions`);
     assert.ok(!riskyTriggerRe.test(content), `${wf} must not use pull_request_target or workflow_run`);
     const jobsSec = content.slice(content.search(/^jobs:\s*$/m));
-    const jobCount = [...jobsSec.matchAll(/^  [A-Za-z0-9_-]+:\s*$/gm)].length;
+    const runnableJobCount = [...jobsSec.matchAll(/^\s*runs-on:\s*\S+/gm)].length;
     const timeouts = [...jobsSec.matchAll(/^\s*timeout-minutes:\s*(\d+)\s*$/gm)].map((m) => Number(m[1]));
-    assert.equal(timeouts.length, jobCount, `${wf} every job must declare timeout-minutes`);
+    assert.equal(timeouts.length, runnableJobCount, `${wf} every runnable job must declare timeout-minutes`);
     assert.ok(timeouts.length >= 1 && timeouts.every((t) => t >= 1 && t <= 60), `${wf} timeout-minutes must be in 1..60`);
     for (const step of extractWorkflowSteps(content)) {
       if (!step.run) continue;
